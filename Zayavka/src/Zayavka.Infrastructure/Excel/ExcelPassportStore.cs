@@ -2,14 +2,15 @@ using System.Globalization;
 using ClosedXML.Excel;
 using Zayavka.Domain;
 using Zayavka.Domain.Abstractions;
-using Zayavka.Infrastructure.IO;
 
 namespace Zayavka.Infrastructure.Excel;
 
 /// <summary>
-/// Хранилище паспорта оборудования в формате Excel (.xlsx).
-/// Записи журнала работ ведутся на листе «паспорт» (регистронезависимо;
-/// если листа нет — используется первый лист).
+/// Хранилище паспорта оборудования в формате Excel (.xlsx/.xlsm).
+/// Запись («добавить работу», «создать паспорт») выполняется «точечно» через
+/// живой Excel (COM): меняются только нужные ячейки, оформление файла и остальные
+/// ячейки не затрагиваются, резервные копии не создаются. Чтение — ClosedXML
+/// (быстрый просмотр, файл при этом не изменяется).
 /// </summary>
 /// <remarks>
 /// Соответствие столбцов (Excel, 1-based):
@@ -44,6 +45,22 @@ public sealed class ExcelPassportStore : IPassportStore
     };
 
     private static readonly string[] SupportedExtensions = { ".xlsx", ".xlsm" };
+
+    private readonly IExcelWorkbookFactory _workbookFactory;
+
+    public ExcelPassportStore(IExcelWorkbookFactory? workbookFactory = null)
+    {
+        _workbookFactory = workbookFactory ?? CreateDefaultFactory();
+    }
+
+    /// <summary>
+    /// По умолчанию — живой Excel (COM, только Windows); на других ОС (тесты,
+    /// запуск без Excel) — ClosedXML-реализация.
+    /// </summary>
+    private static IExcelWorkbookFactory CreateDefaultFactory() =>
+        OperatingSystem.IsWindows()
+            ? new ComExcelWorkbookFactory()
+            : new ClosedXmlWorkbookFactory();
 
     public bool CanHandle(string filePath)
     {
@@ -86,62 +103,69 @@ public sealed class ExcelPassportStore : IPassportStore
     {
         ArgumentNullException.ThrowIfNull(entry);
 
-        using var workbook = File.Exists(filePath) ? new XLWorkbook(filePath) : new XLWorkbook();
-        var sheet = GetPassportSheet(workbook);
-        EnsureHeader(sheet);
+        var exists = File.Exists(filePath);
 
-        var targetRow = FindInsertRow(sheet, entry.Date);
-        var lastRow = sheet.LastRowUsed()?.RowNumber() ?? 1;
+        using var wb = exists ? _workbookFactory.Open(filePath) : _workbookFactory.Create();
+        var sheet = GetPassportSheet(wb, isNew: !exists);
+        EnsureHeader(wb, sheet);
+
+        var targetRow = FindInsertRow(wb, sheet, entry.Date);
+        var lastRow = LastDataRow(wb, sheet);
 
         // Дата записи в середине журнала: вставляем строку со сдвигом вниз,
         // чтобы сохранить хронологический порядок.
         if (targetRow <= lastRow)
         {
-            sheet.Row(targetRow).InsertRowsAbove(1);
+            wb.InsertRowsAbove(sheet, targetRow, 1);
         }
 
-        WriteEntry(sheet, targetRow, entry);
-        sheet.Columns().AdjustToContents();
+        WriteEntry(wb, sheet, targetRow, entry);
 
-        SafeFileWriter.SaveViaTemp(filePath, tempPath => workbook.SaveAs(tempPath));
+        if (exists)
+        {
+            wb.Save();
+        }
+        else
+        {
+            wb.SaveAs(filePath);
+        }
     }
 
     public void CreateEmpty(string filePath, PassportWorkEntry startEntry)
     {
         ArgumentNullException.ThrowIfNull(startEntry);
 
-        using var workbook = new XLWorkbook();
-        var sheet = workbook.AddWorksheet(SheetName);
-        WriteHeader(sheet);
-        WriteEntry(sheet, 2, startEntry);
-        sheet.Columns().AdjustToContents();
+        using var wb = _workbookFactory.Create();
+        var sheet = GetPassportSheet(wb, isNew: true);
+        WriteHeader(wb, sheet);
+        WriteEntry(wb, sheet, 2, startEntry);
 
-        SafeFileWriter.SaveViaTemp(filePath, tempPath => workbook.SaveAs(tempPath));
+        wb.SaveAs(filePath);
     }
 
-    private static void WriteEntry(IXLWorksheet sheet, int row, PassportWorkEntry entry)
+    private static void WriteEntry(IExcelWorkbook wb, int sheet, int row, PassportWorkEntry entry)
     {
-        SetCell(sheet, row, DateColumn, entry.Date);
-        SetCell(sheet, row, WorkColumn, entry.WorkName);
-        SetCell(sheet, row, WorkStartColumn, entry.StartDate);
-        SetCell(sheet, row, WorkEndColumn, entry.EndDate);
-        SetCell(sheet, row, RequestColumn, entry.RequestNumber);
+        SetCell(wb, sheet, row, DateColumn, entry.Date);
+        SetCell(wb, sheet, row, WorkColumn, entry.WorkName);
+        SetCell(wb, sheet, row, WorkStartColumn, entry.StartDate);
+        SetCell(wb, sheet, row, WorkEndColumn, entry.EndDate);
+        SetCell(wb, sheet, row, RequestColumn, entry.RequestNumber);
     }
 
-    private static void SetCell(IXLWorksheet sheet, int row, int column, string? value)
+    private static void SetCell(IExcelWorkbook wb, int sheet, int row, int column, string? value)
     {
         if (string.IsNullOrEmpty(value))
         {
             return;
         }
 
-        sheet.Cell(row, column).Value = value;
+        wb.WriteValue(sheet, row, column, value);
     }
 
     /// <summary>Определяет строку для вставки записи (хронологический порядок по дате).</summary>
-    private static int FindInsertRow(IXLWorksheet sheet, string dateText)
+    private static int FindInsertRow(IExcelWorkbook wb, int sheet, string dateText)
     {
-        var lastRow = sheet.LastRowUsed()?.RowNumber() ?? 1;
+        var lastRow = LastDataRow(wb, sheet);
 
         if (!TryParseDate(dateText, out var newDate))
         {
@@ -150,7 +174,7 @@ public sealed class ExcelPassportStore : IPassportStore
 
         for (var row = 2; row <= lastRow; row++)
         {
-            if (TryParseDate(ReadCellText(sheet.Cell(row, DateColumn)), out var existing) &&
+            if (TryParseDate(wb.ReadText(sheet, row, DateColumn), out var existing) &&
                 existing > newDate)
             {
                 return row;
@@ -160,8 +184,71 @@ public sealed class ExcelPassportStore : IPassportStore
         return lastRow + 1;
     }
 
-    private static bool TryParseDate(string value, out DateTime date) =>
-        DateTime.TryParseExact(value, "dd.MM.yyyy", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+    /// <summary>Последняя строка журнала работ (заголовок — строка 1, пустой лист — 1).</summary>
+    private static int LastDataRow(IExcelWorkbook wb, int sheet) =>
+        Math.Max(1, wb.LastRowUsed(sheet));
+
+    private static void EnsureHeader(IExcelWorkbook wb, int sheet)
+    {
+        if (wb.LastRowUsed(sheet) == 0)
+        {
+            WriteHeader(wb, sheet);
+            return;
+        }
+
+        // Миграция старых паспортов: дописываем только ОТСУТСТВУЮЩИЕ названия
+        // колонок (например, новые «Начало работ»/«Окончание работ»/«№ заявки»),
+        // не затрагивая существующие данные и заголовки.
+        for (var i = 0; i < Header.Length; i++)
+        {
+            if (wb.ReadText(sheet, 1, i + 1).Length == 0)
+            {
+                wb.WriteText(sheet, 1, i + 1, Header[i]);
+                wb.SetBold(sheet, 1, i + 1, true);
+            }
+        }
+    }
+
+    private static void WriteHeader(IExcelWorkbook wb, int sheet)
+    {
+        for (var i = 0; i < Header.Length; i++)
+        {
+            wb.WriteText(sheet, 1, i + 1, Header[i]);
+            wb.SetBold(sheet, 1, i + 1, true);
+        }
+    }
+
+    /// <summary>
+    /// Возвращает индекс листа «паспорт» (по имени, без учёта регистра);
+    /// для новой книги переименовывает первый лист и убирает лишние листы;
+    /// для существующего файла без листа «паспорт» использует первый лист.
+    /// </summary>
+    private static int GetPassportSheet(IExcelWorkbook wb, bool isNew)
+    {
+        var index = wb.FindSheetIndex(SheetName);
+        if (index > 0)
+        {
+            return index;
+        }
+
+        if (wb.SheetCount == 0)
+        {
+            return wb.AddSheet(SheetName);
+        }
+
+        if (isNew)
+        {
+            wb.RenameSheet(1, SheetName);
+            while (wb.SheetCount > 1)
+            {
+                wb.DeleteSheet(wb.SheetCount);
+            }
+
+            return 1;
+        }
+
+        return 1;
+    }
 
     private static IXLWorksheet GetPassportSheet(XLWorkbook workbook)
     {
@@ -175,37 +262,8 @@ public sealed class ExcelPassportStore : IPassportStore
                ?? workbook.Worksheets.First();
     }
 
-    private static void EnsureHeader(IXLWorksheet sheet)
-    {
-        if (sheet.LastRowUsed() is null)
-        {
-            WriteHeader(sheet);
-            return;
-        }
-
-        // Миграция старых паспортов: дописываем только ОТСУТСТВУЮЩИЕ названия
-        // колонок (например, новые «Начало работ»/«Окончание работ»/«№ заявки»),
-        // не затрагивая существующие данные и заголовки.
-        for (var i = 0; i < Header.Length; i++)
-        {
-            var cell = sheet.Cell(1, i + 1);
-            if (cell.IsEmpty())
-            {
-                cell.Value = Header[i];
-                cell.Style.Font.Bold = true;
-            }
-        }
-    }
-
-    private static void WriteHeader(IXLWorksheet sheet)
-    {
-        for (var i = 0; i < Header.Length; i++)
-        {
-            var cell = sheet.Cell(1, i + 1);
-            cell.Value = Header[i];
-            cell.Style.Font.Bold = true;
-        }
-    }
+    private static bool TryParseDate(string value, out DateTime date) =>
+        DateTime.TryParseExact(value, "dd.MM.yyyy", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
 
     private static string ReadCellText(IXLCell cell)
     {

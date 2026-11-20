@@ -192,7 +192,7 @@ public sealed class ImportRequestsTabControl : UserControl
         {
             MessageBox.Show(this,
                 "Не удалось прочитать журнал.\n\n" + ex.Message +
-                "\n\nЕсли журнал открыт в Excel, закройте его и повторите.",
+                "\n\nУбедитесь, что Microsoft Excel установлен, и повторите попытку.",
                 "Ошибка импорта", MessageBoxButtons.OK, MessageBoxIcon.Error);
             UpdateStatus("Ошибка импорта журнала.");
         }
@@ -311,7 +311,7 @@ public sealed class ImportRequestsTabControl : UserControl
         {
             MessageBox.Show(this,
                 "Не удалось закрыть заявку в журнале.\n\n" + ex.Message +
-                "\n\nЕсли журнал открыт в Excel, закройте его и повторите.",
+                "\n\nУбедитесь, что Microsoft Excel установлен, и повторите попытку.",
                 "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
@@ -349,7 +349,12 @@ public sealed class ImportRequestsTabControl : UserControl
 
         try
         {
-            var newNumber = _journal.ExtendRequest(request, newEndDateStr);
+            // Продлеваем именно выделенную заявку: берём свежие данные по её строке
+            // в журнале (строка могла измениться после импорта, например, добавилась
+            // дата закрытия), иначе — данные из импорта.
+            var fresh = _journal.ReadRequest(request.SourceRow) ?? request;
+
+            var newNumber = _journal.ExtendRequest(fresh, newEndDateStr);
             request.Status = "ПРОДЛЕНА";
             ApplyFilter();
             UpdateStatus($"Заявка успешно продлена! Новый номер: {newNumber}");
@@ -360,7 +365,7 @@ public sealed class ImportRequestsTabControl : UserControl
         {
             MessageBox.Show(this,
                 "Не удалось продлить заявку в журнале.\n\n" + ex.Message +
-                "\n\nЕсли журнал открыт в Excel, закройте его и повторите.",
+                "\n\nУбедитесь, что Microsoft Excel установлен, и повторите попытку.",
                 "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
@@ -436,7 +441,7 @@ public sealed class ImportRequestsTabControl : UserControl
         {
             MessageBox.Show(this,
                 "Не удалось записать в паспорт.\n\n" + ex.Message +
-                "\n\nЕсли файл паспорта открыт в Excel, закройте его и повторите.",
+                "\n\nУбедитесь, что Microsoft Excel установлен, и повторите попытку.",
                 "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }

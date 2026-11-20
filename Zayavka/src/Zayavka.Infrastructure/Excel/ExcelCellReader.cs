@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Reflection;
 using ClosedXML.Excel;
 
 namespace Zayavka.Infrastructure.Excel;
@@ -70,6 +71,76 @@ public static class ExcelCellReader
         var fraction = value - Math.Floor(value);
         var time = TimeSpan.FromDays(fraction);
         return $"{time.Hours:00}:{time.Minutes:00}";
+    }
+
+    /// <summary>
+    /// Читает необработанное значение ячейки (COM <c>Range.Value</c>) как текст.
+    /// Дата → <c>dd.MM.yyyy</c>, число → целое или с дробной частью, bool → TRUE/FALSE.
+    /// </summary>
+    public static string ReadText(object? value)
+    {
+        switch (value)
+        {
+            case null:
+            case Missing:
+            case DBNull:
+                return string.Empty;
+
+            case DateTime dateTime:
+                return dateTime.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
+
+            case double number:
+                return FormatNumber(number);
+
+            case float single:
+                return FormatNumber(single);
+
+            case bool boolean:
+                return boolean ? "TRUE" : "FALSE";
+
+            case string text:
+                return text.Trim();
+
+            default:
+                return Convert.ToString(value, CultureInfo.InvariantCulture)?.Trim() ?? string.Empty;
+        }
+    }
+
+    /// <summary>Читает необработанное значение ячейки (COM <c>Range.Value</c>) как время <c>HH:mm</c>.</summary>
+    public static string ReadTime(object? value)
+    {
+        switch (value)
+        {
+            case null:
+            case Missing:
+            case DBNull:
+                return string.Empty;
+
+            case DateTime dateTime:
+                return dateTime.ToString("HH:mm", CultureInfo.InvariantCulture);
+
+            case double number:
+                return FractionToTime(number);
+
+            case float single:
+                return FractionToTime(single);
+
+            case string text:
+                return NormalizeTime(text);
+
+            default:
+                return NormalizeTime(Convert.ToString(value, CultureInfo.InvariantCulture));
+        }
+    }
+
+    private static string FormatNumber(double value)
+    {
+        if (Math.Abs(value) < 1E15 && Math.Abs(value - Math.Round(value)) < 1E-9)
+        {
+            return ((long)Math.Round(value)).ToString(CultureInfo.InvariantCulture);
+        }
+
+        return value.ToString(CultureInfo.InvariantCulture);
     }
 
     /// <summary>Приводит строку («17:00», «17.00», «0,7083») к виду <c>HH:mm</c>.</summary>

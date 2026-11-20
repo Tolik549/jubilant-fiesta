@@ -33,7 +33,7 @@ public sealed class ExcelJournalServiceTests : IDisposable
     }
 
     private ExcelJournalService CreateService() =>
-        new(_config, () => new DateTime(2025, 11, 3, 10, 30, 0));
+        new(_config, new ClosedXmlWorkbookFactory(), () => new DateTime(2025, 11, 3, 10, 30, 0));
 
     private string CreateJournal(params (int Number, string Workshop, string Volume, string Permission, string Comment)[] rows)
     {
@@ -156,7 +156,7 @@ public sealed class ExcelJournalServiceTests : IDisposable
     }
 
     [Fact]
-    public void SaveJournal_CreatesBackupFile()
+    public void CloseRequest_DoesNotCreateBackupFile()
     {
         var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
         _config.SetJournalPath(path);
@@ -164,7 +164,8 @@ public sealed class ExcelJournalServiceTests : IDisposable
 
         service.CloseRequest(service.ImportOpenRequests().Single());
 
+        // Резервные копии не создаются — файл перезаписывается «точечно» через Excel.
         var backups = Directory.GetFiles(_root, "*_backup_*");
-        Assert.NotEmpty(backups);
+        Assert.Empty(backups);
     }
 }

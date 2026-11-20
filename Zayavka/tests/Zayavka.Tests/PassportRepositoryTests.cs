@@ -23,7 +23,7 @@ public sealed class PassportRepositoryTests : IDisposable
 
         _repository = new PassportRepository(
             _config,
-            new IPassportStore[] { new ExcelPassportStore(), new CsvPassportStore() },
+            new IPassportStore[] { new ExcelPassportStore(new ClosedXmlWorkbookFactory()), new CsvPassportStore() },
             () => new DateTime(2025, 11, 3));
     }
 

@@ -1,19 +1,20 @@
 using System.Globalization;
-using ClosedXML.Excel;
 using Zayavka.Domain;
 using Zayavka.Domain.Abstractions;
-using Zayavka.Infrastructure.IO;
 
 namespace Zayavka.Infrastructure.Excel;
 
 /// <summary>
 /// Сервис журнала местных заявок в формате Excel (первый лист книги).
-/// Импортирует открытые заявки, закрывает и продлевает их, записывая
-/// изменения обратно в файл журнала.
+/// Импортирует открытые заявки, закрывает и продлевает их, записывая изменения
+/// «точечно» в нужные ячейки через живой Excel (COM): оформление файла и остальные
+/// ячейки не затрагиваются, резервные копии не создаются. В многопользовательском
+/// режиме Excel сам предупреждает об одновременном заполнении файла и предлагает
+/// сохранить значения одного из пользователей.
 /// </summary>
 public sealed class ExcelJournalService : IRequestJournalService
 {
-    // Столбцы журнала (0-based индексы — как в исходном проекте; в ClosedXML +1).
+    // Столбцы журнала (0-based индексы — как в исходном проекте; в ячейки +1).
     private const int ColNumber = 0;        // A  Номер заявки
     private const int ColDate = 1;          // B  Дата подачи
     private const int ColWorkshop = 3;      // D  Цех
@@ -34,13 +35,27 @@ public sealed class ExcelJournalService : IRequestJournalService
     private const int ColReserveTime = 25;  // Z  Время ввода в резерв
 
     private readonly IAppConfig _config;
+    private readonly IExcelWorkbookFactory _workbookFactory;
     private readonly Func<DateTime> _now;
 
-    public ExcelJournalService(IAppConfig config, Func<DateTime>? nowProvider = null)
+    public ExcelJournalService(
+        IAppConfig config,
+        IExcelWorkbookFactory? workbookFactory = null,
+        Func<DateTime>? nowProvider = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
+        _workbookFactory = workbookFactory ?? CreateDefaultFactory();
         _now = nowProvider ?? (() => DateTime.Now);
     }
+
+    /// <summary>
+    /// По умолчанию — живой Excel (COM, только Windows); на других ОС (тесты,
+    /// запуск без Excel) — ClosedXML-реализация.
+    /// </summary>
+    private static IExcelWorkbookFactory CreateDefaultFactory() =>
+        OperatingSystem.IsWindows()
+            ? new ComExcelWorkbookFactory()
+            : new ClosedXmlWorkbookFactory();
 
     public string JournalPath
     {
@@ -58,20 +73,20 @@ public sealed class ExcelJournalService : IRequestJournalService
             return result;
         }
 
-        using var workbook = new XLWorkbook(path);
-        var sheet = GetJournalSheet(workbook);
-        if (sheet is null)
+        using var wb = _workbookFactory.Open(path);
+        var sheet = GetJournalSheet(wb);
+        if (sheet < 0)
         {
             return result;
         }
 
-        var lastRow = sheet.LastRowUsed()?.RowNumber() ?? 0;
+        var lastRow = wb.LastRowUsed(sheet);
 
         // Строка 1 — заголовок, данные начинаются со строки 2.
         for (var row = 2; row <= lastRow; row++)
         {
-            var permission = ReadText(sheet, row, ColPermission);
-            var comment = ReadText(sheet, row, ColComment);
+            var permission = wb.ReadText(sheet, row, ColPermission + 1);
+            var comment = wb.ReadText(sheet, row, ColComment + 1);
 
             // Открытая заявка — разрешение и комментарий пусты.
             if (permission.Length != 0 || comment.Length != 0)
@@ -79,7 +94,7 @@ public sealed class ExcelJournalService : IRequestJournalService
                 continue;
             }
 
-            var record = ReadRequestRow(sheet, row);
+            var record = ReadRequestRow(wb, sheet, row);
 
             if (record.Number.Length == 0 && record.Name.Length == 0 &&
                 record.Equipment.Length == 0 && record.Volume.Length == 0)
@@ -101,15 +116,15 @@ public sealed class ExcelJournalService : IRequestJournalService
             return null;
         }
 
-        using var workbook = new XLWorkbook(path);
-        var sheet = GetJournalSheet(workbook);
-        if (sheet is null)
+        using var wb = _workbookFactory.Open(path);
+        var sheet = GetJournalSheet(wb);
+        if (sheet < 0)
         {
             return null;
         }
 
-        var lastRow = sheet.LastRowUsed()?.RowNumber() ?? 0;
-        return sourceRow > lastRow ? null : ReadRequestRow(sheet, sourceRow);
+        var lastRow = wb.LastRowUsed(sheet);
+        return sourceRow > lastRow ? null : ReadRequestRow(wb, sheet, sourceRow);
     }
 
     public void CloseRequest(RequestRecord request)
@@ -117,14 +132,17 @@ public sealed class ExcelJournalService : IRequestJournalService
         ArgumentNullException.ThrowIfNull(request);
         EnsureJournalExists();
 
-        using var workbook = new XLWorkbook(JournalPath);
-        var sheet = GetJournalSheet(workbook)
-            ?? throw new InvalidOperationException("В журнале нет листов.");
+        using var wb = _workbookFactory.Open(JournalPath);
+        var sheet = GetJournalSheet(wb);
+        if (sheet < 0)
+        {
+            throw new InvalidOperationException("В журнале нет листов.");
+        }
 
         var row = request.SourceRow;
 
-        var reserveDate = ReadText(sheet, row, ColReserveDate);
-        var reserveTime = ExcelCellReader.ReadTime(sheet.Cell(row, ColReserveTime + 1));
+        var reserveDate = wb.ReadText(sheet, row, ColReserveDate + 1);
+        var reserveTime = wb.ReadTime(sheet, row, ColReserveTime + 1);
 
         // Дата/время фактического окончания: из резерва, иначе — текущие.
         var actualDate = reserveDate.Length > 0
@@ -134,11 +152,13 @@ public sealed class ExcelJournalService : IRequestJournalService
             ? reserveTime
             : _now().ToString("HH:mm", CultureInfo.InvariantCulture);
 
-        SetText(sheet, row, ColActualDate, actualDate);
-        SetTimeText(sheet, row, ColActualTime, actualTime);
-        SetText(sheet, row, ColPermission, "Разрешено");
+        SetText(wb, sheet, row, ColActualDate, actualDate);
+        SetTimeText(wb, sheet, row, ColActualTime, actualTime);
+        SetText(wb, sheet, row, ColPermission, "Разрешено");
 
-        SaveJournal(workbook);
+        // Сохранение выполняет Excel — появляются его диалоги о занятом файле
+        // и об одновременном заполнении (если файл открыт другим пользователем).
+        wb.Save();
     }
 
     public string ExtendRequest(RequestRecord request, string newEndDate)
@@ -147,65 +167,74 @@ public sealed class ExcelJournalService : IRequestJournalService
         ArgumentException.ThrowIfNullOrWhiteSpace(newEndDate);
         EnsureJournalExists();
 
-        using var workbook = new XLWorkbook(JournalPath);
-        var sheet = GetJournalSheet(workbook)
-            ?? throw new InvalidOperationException("В журнале нет листов.");
+        using var wb = _workbookFactory.Open(JournalPath);
+        var sheet = GetJournalSheet(wb);
+        if (sheet < 0)
+        {
+            throw new InvalidOperationException("В журнале нет листов.");
+        }
 
         var sourceRow = request.SourceRow;
-        var lastRow = FindLastRowWithData(sheet, ColNumber);
-        var newNumber = GetNextRequestNumber(sheet, lastRow);
+        var lastRow = FindLastRowWithData(wb, sheet, ColNumber);
+        var newNumber = GetNextRequestNumber(wb, sheet, lastRow);
         var newRow = lastRow + 1;
 
         var cleanVolume = CleanVolume(request.Volume);
 
-        SetText(sheet, newRow, ColNumber, newNumber);
-        SetText(sheet, newRow, ColDate, _now().ToString("dd.MM.yy", CultureInfo.InvariantCulture));
-        SetText(sheet, newRow, ColWorkshop, ReadText(sheet, sourceRow, ColWorkshop));
-        SetText(sheet, newRow, ColPrefix, ReadText(sheet, sourceRow, ColPrefix));
-        SetText(sheet, newRow, ColName, ReadText(sheet, sourceRow, ColName));
-        SetText(sheet, newRow, ColEquipment, ReadText(sheet, sourceRow, ColEquipment));
-        SetText(sheet, newRow, ColVolume, cleanVolume + " (Продление заявки №" + request.Number + ")");
-        SetText(sheet, newRow, ColStartDate, ReadText(sheet, sourceRow, ColEndDate));
-        SetText(sheet, newRow, ColStartTime, ExcelCellReader.ReadTime(sheet.Cell(sourceRow, ColEndTime + 1)));
-        SetText(sheet, newRow, ColEndDate, newEndDate);
-        SetTimeText(sheet, newRow, ColEndTime, "17:00");
-        SetText(sheet, newRow, ColEmergency, "СЗ");
-        SetText(sheet, sourceRow, ColComment, "Заявка продлена. См. заявку №" + newNumber);
+        SetText(wb, sheet, newRow, ColNumber, newNumber);
+        SetText(wb, sheet, newRow, ColDate, _now().ToString("dd.MM.yy", CultureInfo.InvariantCulture));
+        SetText(wb, sheet, newRow, ColWorkshop, wb.ReadText(sheet, sourceRow, ColWorkshop + 1));
+        SetText(wb, sheet, newRow, ColPrefix, wb.ReadText(sheet, sourceRow, ColPrefix + 1));
+        SetText(wb, sheet, newRow, ColName, wb.ReadText(sheet, sourceRow, ColName + 1));
+        SetText(wb, sheet, newRow, ColEquipment, wb.ReadText(sheet, sourceRow, ColEquipment + 1));
+        SetText(wb, sheet, newRow, ColVolume, cleanVolume + " (Продление заявки №" + request.Number + ")");
+        SetText(wb, sheet, newRow, ColStartDate, wb.ReadText(sheet, sourceRow, ColEndDate + 1));
+        SetTimeText(wb, sheet, newRow, ColStartTime, wb.ReadTime(sheet, sourceRow, ColEndTime + 1));
+        SetText(wb, sheet, newRow, ColEndDate, newEndDate);
+        SetTimeText(wb, sheet, newRow, ColEndTime, "17:00");
+        SetText(wb, sheet, newRow, ColEmergency, "СЗ");
+        SetText(wb, sheet, sourceRow, ColComment, "Заявка продлена. См. заявку №" + newNumber);
 
-        SaveJournal(workbook);
+        wb.Save();
         return newNumber;
     }
 
-    private static IXLWorksheet? GetJournalSheet(XLWorkbook workbook) =>
-        workbook.Worksheets.Count > 0 ? workbook.Worksheets.First() : null;
-
-    /// <summary>Читает одну строку журнала в запись заявки.</summary>
-    private static RequestRecord ReadRequestRow(IXLWorksheet sheet, int row)
+    private static RequestRecord ReadRequestRow(IExcelWorkbook wb, int sheet, int row)
     {
-        var permission = ReadText(sheet, row, ColPermission);
-        var comment = ReadText(sheet, row, ColComment);
+        var permission = wb.ReadText(sheet, row, ColPermission + 1);
+        var comment = wb.ReadText(sheet, row, ColComment + 1);
 
         return new RequestRecord
         {
-            Number = ReadText(sheet, row, ColNumber),
-            DateStr = ReadText(sheet, row, ColDate),
-            StartDate = ReadText(sheet, row, ColStartDate),
-            StartTime = ExcelCellReader.ReadTime(sheet.Cell(row, ColStartTime + 1)),
-            Workshop = ReadText(sheet, row, ColWorkshop),
-            Prefix = ReadText(sheet, row, ColPrefix),
-            Name = ReadText(sheet, row, ColName),
-            Equipment = ReadText(sheet, row, ColEquipment),
-            Volume = ReadText(sheet, row, ColVolume),
-            EndDate = ReadText(sheet, row, ColEndDate),
-            EndTime = ExcelCellReader.ReadTime(sheet.Cell(row, ColEndTime + 1)),
-            ActualDate = ReadText(sheet, row, ColActualDate),
-            ActualTime = ExcelCellReader.ReadTime(sheet.Cell(row, ColActualTime + 1)),
+            Number = wb.ReadText(sheet, row, ColNumber + 1),
+            DateStr = wb.ReadText(sheet, row, ColDate + 1),
+            StartDate = wb.ReadText(sheet, row, ColStartDate + 1),
+            StartTime = wb.ReadTime(sheet, row, ColStartTime + 1),
+            Workshop = wb.ReadText(sheet, row, ColWorkshop + 1),
+            Prefix = wb.ReadText(sheet, row, ColPrefix + 1),
+            Name = wb.ReadText(sheet, row, ColName + 1),
+            Equipment = wb.ReadText(sheet, row, ColEquipment + 1),
+            Volume = wb.ReadText(sheet, row, ColVolume + 1),
+            EndDate = wb.ReadText(sheet, row, ColEndDate + 1),
+            EndTime = wb.ReadTime(sheet, row, ColEndTime + 1),
+            ActualDate = wb.ReadText(sheet, row, ColActualDate + 1),
+            ActualTime = wb.ReadTime(sheet, row, ColActualTime + 1),
             Status = permission.Length == 0 && comment.Length == 0 ? "ОТКРЫТА" : "ЗАКРЫТА",
-            ReserveDate = ReadText(sheet, row, ColReserveDate),
-            ReserveTime = ExcelCellReader.ReadTime(sheet.Cell(row, ColReserveTime + 1)),
+            ReserveDate = wb.ReadText(sheet, row, ColReserveDate + 1),
+            ReserveTime = wb.ReadTime(sheet, row, ColReserveTime + 1),
             SourceRow = row,
         };
     }
+
+    /// <summary>Журнал — первый лист книги; индекс 1, либо -1 если листов нет.</summary>
+    private static int GetJournalSheet(IExcelWorkbook wb) =>
+        wb.SheetCount > 0 ? 1 : -1;
+
+    private static void SetText(IExcelWorkbook wb, int sheet, int row, int column, string? value) =>
+        wb.WriteText(sheet, row, column + 1, value ?? string.Empty);
+
+    private static void SetTimeText(IExcelWorkbook wb, int sheet, int row, int column, string? value) =>
+        SetText(wb, sheet, row, column, ExcelCellReader.NormalizeTime(value));
 
     private void EnsureJournalExists()
     {
@@ -218,25 +247,12 @@ public sealed class ExcelJournalService : IRequestJournalService
         }
     }
 
-    private static string ReadText(IXLWorksheet sheet, int row, int column) =>
-        ExcelCellReader.ReadText(sheet.Cell(row, column + 1));
-
-    private static void SetText(IXLWorksheet sheet, int row, int column, string? value)
+    private static int FindLastRowWithData(IExcelWorkbook wb, int sheet, int column)
     {
-        var cell = sheet.Cell(row, column + 1);
-        cell.Style.NumberFormat.Format = "@"; // текстовый формат, как в исходном проекте
-        cell.Value = value ?? string.Empty;
-    }
-
-    private static void SetTimeText(IXLWorksheet sheet, int row, int column, string? value) =>
-        SetText(sheet, row, column, ExcelCellReader.NormalizeTime(value));
-
-    private static int FindLastRowWithData(IXLWorksheet sheet, int column)
-    {
-        var last = sheet.LastRowUsed()?.RowNumber() ?? 0;
+        var last = wb.LastRowUsed(sheet);
         for (var row = last; row >= 2; row--)
         {
-            if (ReadText(sheet, row, column).Length != 0)
+            if (wb.ReadText(sheet, row, column + 1).Length != 0)
             {
                 return row;
             }
@@ -245,14 +261,14 @@ public sealed class ExcelJournalService : IRequestJournalService
         return 0;
     }
 
-    private static string GetNextRequestNumber(IXLWorksheet sheet, int lastRow)
+    private static string GetNextRequestNumber(IExcelWorkbook wb, int sheet, int lastRow)
     {
         if (lastRow == 0)
         {
             return "1";
         }
 
-        var text = ReadText(sheet, lastRow, ColNumber);
+        var text = wb.ReadText(sheet, lastRow, ColNumber + 1);
         return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
             ? (number + 1).ToString(CultureInfo.InvariantCulture)
             : "1";
@@ -282,32 +298,5 @@ public sealed class ExcelJournalService : IRequestJournalService
         }
 
         return text.Trim();
-    }
-
-    private void SaveJournal(XLWorkbook workbook)
-    {
-        var path = JournalPath;
-
-        // Резервная копия перед перезаписью (аналог BackupJournalFile).
-        CreateBackup(path);
-
-        SafeFileWriter.SaveViaTemp(path, tempPath => workbook.SaveAs(tempPath));
-    }
-
-    private static string? CreateBackup(string fileName)
-    {
-        try
-        {
-            var directory = Path.GetDirectoryName(Path.GetFullPath(fileName)) ?? ".";
-            var name = Path.GetFileNameWithoutExtension(fileName);
-            var extension = Path.GetExtension(fileName);
-            var backup = Path.Combine(directory, $"{name}_backup_{DateTime.Now:yyyyMMdd_HHmmss}{extension}");
-            File.Copy(fileName, backup, overwrite: true);
-            return backup;
-        }
-        catch
-        {
-            return null;
-        }
     }
 }

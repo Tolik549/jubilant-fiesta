@@ -21,17 +21,21 @@ internal static class Program
         // и import_requests_config.ini (путь к журналу заявок).
         IAppConfig config = new IniAppConfig();
 
-        // Хранилища паспортов: Excel — приоритет, CSV — резервный формат.
+        // Хранилища паспортов: Excel (запись «точечно» через живой Excel/COM)
+        // и CSV (резервный формат).
+        var excelWorkbookFactory = new ComExcelWorkbookFactory();
+
         var passportRepository = new PassportRepository(
             config,
             new IPassportStore[]
             {
-                new ExcelPassportStore(),
+                new ExcelPassportStore(excelWorkbookFactory),
                 new CsvPassportStore(),
             });
 
-        // Сервис журнала заявок (импорт/закрытие/продление).
-        var journalService = new ExcelJournalService(config);
+        // Сервис журнала заявок (импорт/закрытие/продление) — через живой Excel (COM),
+        // чтобы сохранять оформление файла и не мешать многопользовательской работе.
+        var journalService = new ExcelJournalService(config, excelWorkbookFactory);
 
         Application.Run(new MainForm(passportRepository, journalService));
     }

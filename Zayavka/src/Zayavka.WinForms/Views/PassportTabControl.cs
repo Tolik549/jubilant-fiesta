@@ -290,7 +290,7 @@ public sealed class PassportTabControl : UserControl
         {
             MessageBox.Show(this,
                 "Не удалось записать работу в файл паспорта.\n\n" + ex.Message +
-                "\n\nПроверьте, что файл паспорта не открыт в Excel.",
+                "\n\nУбедитесь, что Microsoft Excel установлен, и повторите попытку.",
                 "Ошибка записи", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }

@@ -7,7 +7,7 @@ namespace Zayavka.Tests;
 public sealed class ExcelPassportStoreTests : IDisposable
 {
     private readonly string _dir;
-    private readonly ExcelPassportStore _store = new();
+    private readonly ExcelPassportStore _store = new(new ClosedXmlWorkbookFactory());
 
     public ExcelPassportStoreTests()
     {
