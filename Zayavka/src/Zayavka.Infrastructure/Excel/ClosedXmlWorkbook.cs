@@ -124,6 +124,13 @@ public sealed class ClosedXmlWorkbook : IExcelWorkbook
         cell.Value = value;
     }
 
+    public void WriteDate(int sheetIndex, int row, int column, DateTime value)
+    {
+        var cell = _workbook.Worksheet(sheetIndex).Cell(row, column);
+        cell.Value = value;                            // ClosedXML сделает тип ячейки DateTime
+        cell.Style.NumberFormat.Format = "dd.MM.yyyy"; // формат отображения «дд.мм.гггг»
+    }
+
     public void SetBold(int sheetIndex, int row, int column, bool bold) =>
         _workbook.Worksheet(sheetIndex).Cell(row, column).Style.Font.Bold = bold;
 

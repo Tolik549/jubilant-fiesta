@@ -887,6 +887,14 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
         cell.Value2 = value;
     }
 
+    public void WriteDate(int sheetIndex, int row, int column, DateTime value)
+    {
+        EnsureWorkbook();
+        dynamic cell = _workbook!.Worksheets[sheetIndex].Cells[row, column];
+        cell.NumberFormat = "dd.MM.yyyy";   // формат отображения «дд.мм.гггг»
+        cell.Value2 = value;                 // реальная дата а не текст
+    }
+
     public void SetBold(int sheetIndex, int row, int column, bool bold)
     {
         EnsureWorkbook();

@@ -61,6 +61,12 @@ public interface IExcelWorkbook : IDisposable
     /// <summary>Пишет значение в текстовом формате (NumberFormat "@"), как в исходном проекте.</summary>
     void WriteText(int sheetIndex, int row, int column, string value);
 
+    /// <summary>
+    /// Пишет дату как значение ячейки «дата» (не текст) с форматом отображения
+    /// <c>dd.MM.yyyy</c>.
+    /// </summary>
+    void WriteDate(int sheetIndex, int row, int column, DateTime value);
+
     /// <summary>Делает шрифт ячейки полужирным (для заголовков).</summary>
     void SetBold(int sheetIndex, int row, int column, bool bold);
 

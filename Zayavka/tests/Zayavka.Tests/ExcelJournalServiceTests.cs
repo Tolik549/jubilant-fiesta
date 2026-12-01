@@ -213,7 +213,9 @@ public sealed class ExcelJournalServiceTests : IDisposable
         using var workbook = new XLWorkbook(path);
         var sheet = workbook.Worksheets.First();
         Assert.Equal("Разрешено", sheet.Cell(2, 23).GetString());
-        Assert.Equal("03.11.25", sheet.Cell(2, 21).GetString());
+        var resultDateCell = sheet.Cell(2, 21);
+        Assert.Equal(new DateTime(2025, 11, 3), resultDateCell.GetDateTime().Date);
+        Assert.Contains("dd.MM.yyyy", resultDateCell.Style.NumberFormat.Format);
         Assert.Equal("10:30", sheet.Cell(2, 22).GetString());
 
         // После закрытия заявка больше не считается открытой.
@@ -236,7 +238,9 @@ public sealed class ExcelJournalServiceTests : IDisposable
         using var workbook = new XLWorkbook(path);
         var sheet = workbook.Worksheets.First();
         Assert.Equal("Разрешено", sheet.Cell(2, 23).GetString());
-        Assert.Equal("05.11.25", sheet.Cell(2, 21).GetString());
+        var reserveDateCell = sheet.Cell(2, 21);
+        Assert.Equal(new DateTime(2025, 11, 5), reserveDateCell.GetDateTime().Date);
+        Assert.Contains("dd.MM.yyyy", reserveDateCell.Style.NumberFormat.Format);
         Assert.Equal("13:45", sheet.Cell(2, 22).GetString());
     }
 
@@ -255,7 +259,7 @@ public sealed class ExcelJournalServiceTests : IDisposable
         using var workbook = new XLWorkbook(path);
         var sheet = workbook.Worksheets.First();
         Assert.Equal("Разрешено", sheet.Cell(2, 23).GetString());
-        Assert.Equal("06.11.25", sheet.Cell(2, 21).GetString());
+        Assert.Equal(new DateTime(2025, 11, 6), sheet.Cell(2, 21).GetDateTime().Date);
         Assert.Equal("14:30", sheet.Cell(2, 22).GetString());
     }
 
@@ -272,7 +276,7 @@ public sealed class ExcelJournalServiceTests : IDisposable
 
         using var workbook = new XLWorkbook(path);
         var sheet = workbook.Worksheets.First();
-        Assert.Equal("06.11.25", sheet.Cell(2, 21).GetString());
+        Assert.Equal(new DateTime(2025, 11, 6), sheet.Cell(2, 21).GetDateTime().Date);
         Assert.Equal("10:30", sheet.Cell(2, 22).GetString());
     }
 
@@ -296,7 +300,7 @@ public sealed class ExcelJournalServiceTests : IDisposable
 
         // Новая строка (5) содержит продлённую заявку.
         Assert.Equal("73", sheet.Cell(5, 1).GetString());
-        Assert.Equal("20.02.25", sheet.Cell(5, 14).GetString());
+        Assert.Equal(new DateTime(2025, 2, 20), sheet.Cell(5, 14).GetDateTime().Date);
         Assert.Equal("ТО насоса (Продление заявки №70)", sheet.Cell(5, 11).GetString());
 
         // В исходной заявке появился комментарий-ссылка.
@@ -330,9 +334,71 @@ public sealed class ExcelJournalServiceTests : IDisposable
         Assert.Equal("ТО насоса (Продление заявки №70)", sheet.Cell(3, 11).GetString());
 
         Assert.Equal("74", sheet.Cell(4, 1).GetString());
-        Assert.Equal("20.02.25", sheet.Cell(4, 14).GetString());
+        Assert.Equal(new DateTime(2025, 2, 20), sheet.Cell(4, 14).GetDateTime().Date);
         Assert.Equal("ТО насоса (Продление заявки №70)", sheet.Cell(4, 11).GetString());
         Assert.Equal("Заявка продлена. См. заявку №74", sheet.Cell(2, 24).GetString());
+    }
+
+    [Fact]
+    public void CloseRequest_WritesActualDateAsRealDateCell()
+    {
+        // Дата закрытия пишется настоящей датой (не текстом) с форматом dd.MM.yyyy.
+        var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
+        _config.SetJournalPath(path);
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        service.CloseRequest(request);
+
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        var cell = sheet.Cell(2, 21);
+        Assert.Equal(XLDataType.DateTime, cell.DataType);
+        Assert.Equal(new DateTime(2025, 11, 3), cell.GetDateTime().Date);
+        Assert.Contains("dd.MM.yyyy", cell.Style.NumberFormat.Format);
+    }
+
+    [Fact]
+    public void ExtendRequest_WritesDatesAsRealDateCells()
+    {
+        // Дата подачи, дата начала и дата окончания продления — настоящие даты.
+        var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
+        _config.SetJournalPath(path);
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        service.ExtendRequest(request, "20.02.2025");
+
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        Assert.Equal(XLDataType.DateTime, sheet.Cell(3, 2).DataType);   // дата подачи
+        Assert.Equal(XLDataType.DateTime, sheet.Cell(3, 12).DataType);  // дата начала
+        Assert.Equal(XLDataType.DateTime, sheet.Cell(3, 14).DataType);  // дата окончания
+        Assert.Equal(new DateTime(2025, 2, 20), sheet.Cell(3, 14).GetDateTime().Date);
+        Assert.Contains("dd.MM.yyyy", sheet.Cell(3, 2).Style.NumberFormat.Format);
+        Assert.Contains("dd.MM.yyyy", sheet.Cell(3, 12).Style.NumberFormat.Format);
+        Assert.Contains("dd.MM.yyyy", sheet.Cell(3, 14).Style.NumberFormat.Format);
+    }
+
+    [Fact]
+    public void ExtendRequest_ClearsAllPreviousExtensionMarkersFromVolume()
+    {
+        // В объёме работ старой заявки несколько пометок продлений (в т.ч. без «№»,
+        // с лишними пробелами) — после продления в новой заявке остаётся только одна.
+        var path = CreateJournal(
+            (70, "КТЦ", "ТО насоса (Продление заявки 1) и ( Продление заявки № 2 )", "", ""),
+            (71, "ЭЦ", "ТО ЭД", "Разрешено", ""));
+        _config.SetJournalPath(path);
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        var newNumber = service.ExtendRequest(request, "20.02.2025");
+
+        Assert.Equal("72", newNumber);
+
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        Assert.Equal("ТО насоса и (Продление заявки №70)", sheet.Cell(4, 11).GetString());
     }
 
     [Fact]
@@ -512,6 +578,7 @@ public sealed class ExcelJournalServiceTests : IDisposable
             new object?[lastRow - firstRow + 1, lastColumn - firstColumn + 1];
         public void WriteValue(int sheetIndex, int row, int column, string value) { }
         public void WriteText(int sheetIndex, int row, int column, string value) { }
+        public void WriteDate(int sheetIndex, int row, int column, DateTime value) { }
         public void SetBold(int sheetIndex, int row, int column, bool bold) { }
         public void InsertRowsAbove(int sheetIndex, int row, int count) { }
         public void Save() => throw new InvalidOperationException("Сохранять read-only книгу нельзя");

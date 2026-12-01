@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 using ClosedXML.Excel;
 using Zayavka.Domain;
 using Zayavka.Domain.Abstractions;
@@ -301,7 +302,7 @@ public sealed class ExcelJournalService : IRequestJournalService
                 ? ExcelCellReader.NormalizeTime(actualTime)
                 : _now().ToString("HH:mm", CultureInfo.InvariantCulture);
 
-        SetText(wb, sheet, row, ColActualDate, actualDateValue);
+        SetDateText(wb, sheet, row, ColActualDate, actualDateValue);
         SetTimeText(wb, sheet, row, ColActualTime, actualTimeValue);
         SetText(wb, sheet, row, ColPermission, "Разрешено");
 
@@ -341,15 +342,15 @@ public sealed class ExcelJournalService : IRequestJournalService
         var cleanVolume = CleanVolume(request.Volume);
 
         SetText(wb, sheet, newRow, ColNumber, newNumber);
-        SetText(wb, sheet, newRow, ColDate, _now().ToString("dd.MM.yy", CultureInfo.InvariantCulture));
+        SetDate(wb, sheet, newRow, ColDate, _now().Date);
         SetText(wb, sheet, newRow, ColWorkshop, wb.ReadText(sheet, sourceRow, ColWorkshop + 1));
         SetText(wb, sheet, newRow, ColPrefix, wb.ReadText(sheet, sourceRow, ColPrefix + 1));
         SetText(wb, sheet, newRow, ColName, wb.ReadText(sheet, sourceRow, ColName + 1));
         SetText(wb, sheet, newRow, ColEquipment, wb.ReadText(sheet, sourceRow, ColEquipment + 1));
         SetText(wb, sheet, newRow, ColVolume, cleanVolume + " (Продление заявки №" + request.Number + ")");
-        SetText(wb, sheet, newRow, ColStartDate, wb.ReadText(sheet, sourceRow, ColEndDate + 1));
+        SetDateText(wb, sheet, newRow, ColStartDate, wb.ReadText(sheet, sourceRow, ColEndDate + 1));
         SetTimeText(wb, sheet, newRow, ColStartTime, wb.ReadTime(sheet, sourceRow, ColEndTime + 1));
-        SetText(wb, sheet, newRow, ColEndDate, newEndDate);
+        SetDateText(wb, sheet, newRow, ColEndDate, newEndDate);
         SetTimeText(wb, sheet, newRow, ColEndTime, "17:00");
         SetText(wb, sheet, newRow, ColEmergency, "СЗ");
         SetText(wb, sheet, sourceRow, ColComment, "Заявка продлена. См. заявку №" + newNumber);
@@ -412,6 +413,36 @@ public sealed class ExcelJournalService : IRequestJournalService
     private static void SetTimeText(IExcelWorkbook wb, int sheet, int row, int column, string? value) =>
         SetText(wb, sheet, row, column, ExcelCellReader.NormalizeTime(value));
 
+    /// <summary>Пишет известную дату как ячейку «дата» с форматом dd.MM.yyyy.</summary>
+    private static void SetDate(IExcelWorkbook wb, int sheet, int row, int column, DateTime date) =>
+        wb.WriteDate(sheet, row, column + 1, date);
+
+    /// <summary>
+    /// Пишет дату, заданную строкой, как ячейку «дата» с форматом dd.MM.yyyy.
+    /// Если строку распознать датой не удалось — сохраняет как текст (не теряет данные).
+    /// </summary>
+    private static void SetDateText(IExcelWorkbook wb, int sheet, int row, int column, string? value)
+    {
+        if (TryParseJournalDate(value, out var date))
+        {
+            SetDate(wb, sheet, row, column, date);
+        }
+        else
+        {
+            wb.WriteText(sheet, row, column + 1, value ?? string.Empty);
+        }
+    }
+
+    /// <summary>Распознаёт дату по форматам журнала (dd.MM.yyyy, d.M.yyyy, dd.MM.yy, d.M.yy).</summary>
+    private static bool TryParseJournalDate(string? value, out DateTime date)
+    {
+        date = default;
+        var text = (value ?? string.Empty).Trim();
+        return text.Length != 0 &&
+               DateTime.TryParseExact(text, DateFormats, CultureInfo.InvariantCulture,
+                   DateTimeStyles.None, out date);
+    }
+
     private void EnsureJournalExists()
     {
         var path = JournalPath;
@@ -472,31 +503,25 @@ public sealed class ExcelJournalService : IRequestJournalService
             : "1";
     }
 
-    /// <summary>Удаляет из объёма работ пометки о предыдущих продлениях.</summary>
+    /// <summary>
+    /// Удаляет из объёма работ пометки о ВСЕХ продлениях (и прошлых, и текущего),
+    /// чтобы в новой заявке не накапливалось по несколько пометок:
+    /// «(Продление заявки №х) (Продление заявки №у)». Распознаёт разные варианты
+    /// оформления (с «№» и без, с лишними пробелами) — в т.ч. от старых строк.
+    /// </summary>
     private static string CleanVolume(string? volume)
     {
         var text = volume ?? string.Empty;
-        const string marker = " (Продление заявки №";
-
-        while (true)
-        {
-            var start = text.IndexOf(marker, StringComparison.Ordinal);
-            if (start < 0)
-            {
-                break;
-            }
-
-            var end = text.IndexOf(')', start);
-            if (end < 0)
-            {
-                break;
-            }
-
-            text = text.Remove(start, end - start + 1);
-        }
-
-        return text.Trim();
+        text = ExtensionMarkerRegex.Replace(text, string.Empty);
+        // Схлопываем лишние пробелы, оставшиеся от удалённых пометок.
+        text = Regex.Replace(text, @"\s{2,}", " ", RegexOptions.CultureInvariant).Trim();
+        return text;
     }
+
+    /// <summary>Пометка продления в объёме работ: «(Продление заявки №70)» и его варианты.</summary>
+    private static readonly Regex ExtensionMarkerRegex = new(
+        @"\s*\(\s*Продление\s+заявки\s*№?\s*\d+\s*\)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     /// <summary>
     /// Приводит пользовательскую дату к формату журнала <c>dd.MM.yy</c>
