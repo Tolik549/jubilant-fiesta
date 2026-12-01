@@ -78,7 +78,7 @@ public sealed class ExcelPassportStore : IPassportStore
 
         for (var row = 2; row <= lastRow; row++)
         {
-            var date = ReadCellText(sheet.Cell(row, DateColumn));
+            var date = ReadDateCellText(sheet.Cell(row, DateColumn));
             var work = ReadCellText(sheet.Cell(row, WorkColumn));
 
             if (date.Length == 0 && work.Length == 0)
@@ -145,11 +145,26 @@ public sealed class ExcelPassportStore : IPassportStore
 
     private static void WriteEntry(IExcelWorkbook wb, int sheet, int row, PassportWorkEntry entry)
     {
-        SetCell(wb, sheet, row, DateColumn, entry.Date);
+        WriteTextCell(wb, sheet, row, DateColumn, entry.Date);
         SetCell(wb, sheet, row, WorkColumn, entry.WorkName);
-        SetCell(wb, sheet, row, WorkStartColumn, entry.StartDate);
-        SetCell(wb, sheet, row, WorkEndColumn, entry.EndDate);
+        WriteTextCell(wb, sheet, row, WorkStartColumn, entry.StartDate);
+        WriteTextCell(wb, sheet, row, WorkEndColumn, entry.EndDate);
         SetCell(wb, sheet, row, RequestColumn, entry.RequestNumber);
+    }
+
+    /// <summary>
+    /// Пишет дату/период работ как текст (NumberFormat «@»), чтобы дата всегда была
+    /// единообразным текстом «дд.ММ.гггг», а не превращалась то в число (серийный
+    /// номер с общим форматом), то в текст — из-за такой разницы нарушалась хронология.
+    /// </summary>
+    private static void WriteTextCell(IExcelWorkbook wb, int sheet, int row, int column, string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return;
+        }
+
+        wb.WriteText(sheet, row, column, value);
     }
 
     private static void SetCell(IExcelWorkbook wb, int sheet, int row, int column, string? value)
@@ -174,8 +189,7 @@ public sealed class ExcelPassportStore : IPassportStore
 
         for (var row = 2; row <= lastRow; row++)
         {
-            if (TryParseDate(wb.ReadText(sheet, row, DateColumn), out var existing) &&
-                existing > newDate)
+            if (TryReadDate(wb, sheet, row, out var existing) && existing > newDate)
             {
                 return row;
             }
@@ -262,8 +276,116 @@ public sealed class ExcelPassportStore : IPassportStore
                ?? workbook.Worksheets.First();
     }
 
-    private static bool TryParseDate(string value, out DateTime date) =>
-        DateTime.TryParseExact(value, "dd.MM.yyyy", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+    /// <summary>
+    /// Читает значение колонки «дата» как единый текст «дд.ММ.гггг», независимо от
+    /// того, как дата хранится в ячейке: текстом, настоящей датой Excel или числовым
+    /// серийным номером (в том числе с форматом «общий»).
+    /// </summary>
+    private static string ReadDateCellText(IXLCell cell)
+    {
+        if (cell.IsEmpty())
+        {
+            return string.Empty;
+        }
+
+        if (cell.DataType == XLDataType.DateTime)
+        {
+            return cell.GetDateTime().ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
+        }
+
+        if (cell.DataType == XLDataType.Number &&
+            TryParseOADate(cell.GetDouble(), out var serialDate))
+        {
+            return serialDate.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
+        }
+
+        return NormalizeDateText(cell.GetString());
+    }
+
+    /// <summary>Приводит текстовую дату к единому виду «дд.ММ.гггг» (если она разбирается).</summary>
+    private static string NormalizeDateText(string value)
+    {
+        var text = (value ?? string.Empty).Trim();
+        return TryParseDate(text, out var date)
+            ? date.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture)
+            : text;
+    }
+
+    /// <summary>Читает дату из ячейки колонки «дата» (через «сырое» значение) для вставки по хронологии.</summary>
+    private static bool TryReadDate(IExcelWorkbook wb, int sheet, int row, out DateTime date)
+    {
+        var raw = wb.ReadRawValue(sheet, row, DateColumn);
+        return TryParseDateValue(raw, out date);
+    }
+
+    /// <summary>Разбирает «сырое» значение ячейки как дату (текст, DateTime или серийный номер).</summary>
+    private static bool TryParseDateValue(object? raw, out DateTime date)
+    {
+        switch (raw)
+        {
+            case DateTime dateTime:
+                date = dateTime.Date;
+                return true;
+
+            case string text:
+                return TryParseDate(text, out date);
+
+            case double number:
+                return TryParseOADate(number, out date);
+
+            case float number:
+                return TryParseOADate(number, out date);
+
+            case int number:
+                return TryParseOADate(number, out date);
+
+            case long number:
+                return TryParseOADate(number, out date);
+
+            default:
+                return TryParseDate(raw?.ToString() ?? string.Empty, out date);
+        }
+    }
+
+    /// <summary>Excel-серийный номер даты → DateTime (только в допустимом диапазоне дат).</summary>
+    private static bool TryParseOADate(double value, out DateTime date)
+    {
+        if (value < 1 || value > 2958465)
+        {
+            date = default;
+            return false;
+        }
+
+        try
+        {
+            date = DateTime.FromOADate(value).Date;
+            return true;
+        }
+        catch
+        {
+            date = default;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Разбирает дату из текста в разных форматах («дд.ММ.гггг», «д.М.гггг», «дд.ММ.гг»),
+    /// чтобы даты из журнала (в т. ч. без ведущих нулей) корректно сравнивались.
+    /// </summary>
+    private static bool TryParseDate(string value, out DateTime date)
+    {
+        var text = (value ?? string.Empty).Trim();
+        if (text.Length == 0)
+        {
+            date = default;
+            return false;
+        }
+
+        var formats = new[] { "dd.MM.yyyy", "d.M.yyyy", "dd.MM.yy", "d.M.yy" };
+        return DateTime.TryParseExact(text, formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out date)
+               || DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out date)
+               || DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out date);
+    }
 
     private static string ReadCellText(IXLCell cell)
     {

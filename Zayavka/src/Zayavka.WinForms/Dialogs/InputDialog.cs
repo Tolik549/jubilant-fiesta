@@ -1,3 +1,5 @@
+using Zayavka.WinForms.Theming;
+
 namespace Zayavka.WinForms.Dialogs;
 
 /// <summary>
@@ -23,6 +25,8 @@ internal static class InputDialog
         var textBox = new TextBox { Left = 12, Top = 58, Width = 396, Text = defaultValue };
         var okButton = new Button { Text = "OK", DialogResult = DialogResult.OK, Left = 252, Top = 96, Width = 75 };
         var cancelButton = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel, Left = 333, Top = 96, Width = 75 };
+        UiTheme.StyleButton(okButton, primary: true);
+        UiTheme.StyleButton(cancelButton);
 
         form.Controls.AddRange(new Control[] { label, textBox, okButton, cancelButton });
         form.AcceptButton = okButton;

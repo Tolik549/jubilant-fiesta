@@ -7,12 +7,24 @@ namespace Zayavka.Infrastructure;
 /// <summary>
 /// Репозиторий паспортов оборудования. Сканирует подпапки верхнего уровня папки
 /// паспортов (имя подпапки = название паспорта) и ведёт записи в файл паспорта
-/// (Excel — приоритетный формат, CSV — резервный).
+/// (Excel — приоритетный формат, CSV — резервный). Новые паспорта создаются
+/// со структурой «папка „Паспорт на &lt;оборудование&gt;“ + файл Excel
+/// „&lt;оборудование&gt;.xlsx“ + подпапки „Вибрация“ и „Документы“».
 /// </summary>
 public sealed class PassportRepository : IPassportRepository
 {
-    /// <summary>Имя файла паспорта Excel, создаваемого по умолчанию.</summary>
+    /// <summary>
+    /// Имя файла паспорта Excel по умолчанию (запасной вариант, когда название
+    /// оборудования не заканчивается расширением; новые паспорта используют
+    /// файл «&lt;оборудование&gt;.xlsx», а это имя поддерживается для поиска старых).
+    /// </summary>
     public const string DefaultExcelFileName = "паспорт.xlsx";
+
+    /// <summary>Имя подпапки с замерами вибрации в папке паспорта.</summary>
+    public const string VibrationsFolderName = "Вибрация";
+
+    /// <summary>Имя подпапки с документами в папке паспорта.</summary>
+    public const string DocumentsFolderName = "Документы";
 
     private static readonly string[] PassportFileNames =
     {
@@ -100,58 +112,9 @@ public sealed class PassportRepository : IPassportRepository
         }
     }
 
-    public IReadOnlyList<PassportRecord> FindByEquipment(string equipmentDescriptor)
-    {
-        var descriptor = (equipmentDescriptor ?? string.Empty).Trim();
-        if (descriptor.Length == 0)
-        {
-            return Array.Empty<PassportRecord>();
-        }
+    public IReadOnlyList<PassportRecord> FindByEquipment(string equipmentDescriptor) =>
+        PassportMatcher.FindByEquipment(GetAll(), equipmentDescriptor);
 
-        var all = GetAll();
-        if (all.Count == 0)
-        {
-            return Array.Empty<PassportRecord>();
-        }
-
-        var normalized = NormalizeEquipment(descriptor);
-
-        // 1. Точное совпадение нормализованных имён (чтобы «1КЭН-1» не давал «1КЭН-10»).
-        var exact = all
-            .Where(p => string.Equals(NormalizeEquipment(p.Name), normalized, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        if (exact.Count > 0)
-        {
-            return exact;
-        }
-
-        // 2. Частичное совпадение в обе стороны (как в исходном проекте).
-        return all
-            .Where(p =>
-            {
-                var name = NormalizeEquipment(p.Name);
-                return name.Contains(normalized, StringComparison.OrdinalIgnoreCase)
-                       || normalized.Contains(name, StringComparison.OrdinalIgnoreCase);
-            })
-            .ToList();
-    }
-
-    /// <summary>Срезает служебный префикс «Паспорт на »/«Паспорт » из названия.</summary>
-    private static string NormalizeEquipment(string name)
-    {
-        var value = (name ?? string.Empty).Trim();
-
-        foreach (var prefix in new[] { "Паспорт на ", "Паспорт " })
-        {
-            if (value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            {
-                return value[prefix.Length..].Trim();
-            }
-        }
-
-        return value;
-    }
 
     public bool TryCreateNew(string name, out PassportRecord? record, out string? error)
     {
@@ -171,6 +134,16 @@ public sealed class PassportRepository : IPassportRepository
             return false;
         }
 
+        // Стандартная структура нового паспорта:
+        // папка «Паспорт на <оборудование>», внутри — файл Excel
+        // «<оборудование>.xlsx» и подпапки «Вибрация»/«Документы».
+        var equipmentName = PassportMatcher.NormalizeEquipment(trimmedName);
+        if (equipmentName.Length == 0)
+        {
+            error = "Не задано название оборудования.";
+            return false;
+        }
+
         var root = PassportDirectory;
 
         try
@@ -183,18 +156,20 @@ public sealed class PassportRepository : IPassportRepository
             return false;
         }
 
-        var folder = Path.Combine(root, trimmedName);
+        var folderName = $"Паспорт на {equipmentName}";
+        var folder = Path.Combine(root, folderName);
         if (Directory.Exists(folder))
         {
-            error = $"Паспорт «{trimmedName}» уже существует.";
+            error = $"Паспорт «{folderName}» уже существует.";
             return false;
         }
 
         try
         {
             Directory.CreateDirectory(folder);
+            CreateStandardSubfolders(folder);
 
-            var file = Path.Combine(folder, DefaultExcelFileName);
+            var file = Path.Combine(folder, equipmentName + ".xlsx");
             var store = FindStore(file)
                 ?? throw new InvalidOperationException($"Нет хранилища для формата «{Path.GetExtension(file)}».");
 
@@ -202,7 +177,7 @@ public sealed class PassportRepository : IPassportRepository
 
             record = new PassportRecord
             {
-                Name = trimmedName,
+                Name = folderName,
                 Path = folder,
                 PassportFile = file,
                 LastWork = GetLastWork(file),
@@ -227,6 +202,17 @@ public sealed class PassportRepository : IPassportRepository
         ArgumentNullException.ThrowIfNull(passport);
         ArgumentNullException.ThrowIfNull(entry);
 
+        // Нормализуем даты к единому формату «дд.ММ.гггг»: даты из журнала могут быть
+        // в разных форматах, а все записи паспорта должны выглядеть одинаково.
+        entry = NormalizeEntry(entry);
+
+        // Не допускаем повторной записи одной и той же работы: проверяем среди уже
+        // внесённых записей совпадение по дате, объёму работ и срокам выполнения.
+        if (ContainsWork(GetWorkEntries(passport), entry))
+        {
+            throw new DuplicatePassportWorkException(passport, entry);
+        }
+
         var file = EnsurePassportFile(passport);
 
         var store = FindStore(file)
@@ -234,6 +220,79 @@ public sealed class PassportRepository : IPassportRepository
 
         store.AddWorkEntry(file, entry);
         passport.LastWork = GetLastWork(file);
+    }
+
+    /// <summary>
+    /// Есть ли среди записей паспорта запись, совпадающая с кандидатом
+    /// по дате, объёму работ и срокам выполнения (начало/окончание).
+    /// </summary>
+    private static bool ContainsWork(IReadOnlyList<PassportWorkEntry> entries, PassportWorkEntry candidate)
+    {
+        foreach (var entry in entries)
+        {
+            if (SameField(entry.Date, candidate.Date) &&
+                SameField(entry.WorkName, candidate.WorkName) &&
+                SameField(entry.StartDate, candidate.StartDate) &&
+                SameField(entry.EndDate, candidate.EndDate))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Сравнение двух текстовых полей без учёта регистра и лишних пробелов.</summary>
+    private static bool SameField(string? left, string? right) =>
+        string.Equals((left ?? string.Empty).Trim(), (right ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Приводит запись к единому формату дат («дд.ММ.гггг»): даты из журнала бывают
+    /// с разным количеством цифр («1.10.2025», «03.11.25»), а в паспорте все записи
+    /// должны выглядеть и сравниваться одинаково.
+    /// </summary>
+    private static PassportWorkEntry NormalizeEntry(PassportWorkEntry entry) =>
+        new()
+        {
+            Date = NormalizeDate(entry.Date),
+            WorkName = (entry.WorkName ?? string.Empty).Trim(),
+            StartDate = NormalizeDateTime(entry.StartDate),
+            EndDate = NormalizeDateTime(entry.EndDate),
+            RequestNumber = (entry.RequestNumber ?? string.Empty).Trim(),
+        };
+
+    /// <summary>Приводит дату к виду «дд.ММ.гггг» (если формат распознаётся).</summary>
+    private static string NormalizeDate(string? value)
+    {
+        var text = (value ?? string.Empty).Trim();
+        if (text.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var formats = new[] { "dd.MM.yyyy", "d.M.yyyy", "dd.MM.yy", "d.M.yy" };
+        return DateTime.TryParseExact(text, formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var date)
+            ? date.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture)
+            : text;
+    }
+
+    /// <summary>Приводит «дд.ММ.гггг [чч:мм]» к канонической дате (время не меняется).</summary>
+    private static string NormalizeDateTime(string? value)
+    {
+        var text = (value ?? string.Empty).Trim();
+        if (text.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var parts = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0)
+        {
+            return text;
+        }
+
+        var datePart = NormalizeDate(parts[0]);
+        return parts.Length == 1 ? datePart : $"{datePart} {string.Join(' ', parts.Skip(1))}";
     }
 
     /// <summary>Возвращает файл паспорта, создавая Excel-файл при его отсутствии.</summary>
@@ -247,7 +306,14 @@ public sealed class PassportRepository : IPassportRepository
 
         // Файла нет — создаём Excel-паспорт (приоритетный формат).
         Directory.CreateDirectory(passport.Path);
-        file = Path.Combine(passport.Path, DefaultExcelFileName);
+        CreateStandardSubfolders(passport.Path);
+
+        // Имя файла — по названию оборудования (без служебного префикса «Паспорт на »).
+        var equipmentName = PassportMatcher.NormalizeEquipment(passport.Name);
+        var fileName = string.IsNullOrEmpty(equipmentName)
+            ? DefaultExcelFileName
+            : equipmentName + ".xlsx";
+        file = Path.Combine(passport.Path, fileName);
 
         var creator = FindStore(file)
             ?? throw new InvalidOperationException($"Нет хранилища для формата «{Path.GetExtension(file)}».");
@@ -306,6 +372,16 @@ public sealed class PassportRepository : IPassportRepository
 
     private IPassportStore? FindStore(string filePath) =>
         _stores.FirstOrDefault(store => store.CanHandle(filePath));
+
+    /// <summary>
+    /// Создаёт стандартные подпапки внутри папки паспорта: «Вибрация» и «Документы».
+    /// Повторные вызовы безопасны (папки не удаляются и не перезаписываются).
+    /// </summary>
+    private static void CreateStandardSubfolders(string passportFolder)
+    {
+        Directory.CreateDirectory(Path.Combine(passportFolder, VibrationsFolderName));
+        Directory.CreateDirectory(Path.Combine(passportFolder, DocumentsFolderName));
+    }
 
     private static string? FindPassportFile(string folder)
     {

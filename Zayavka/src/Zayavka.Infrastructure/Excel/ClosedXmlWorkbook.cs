@@ -11,6 +11,9 @@ public sealed class ClosedXmlWorkbookFactory : IExcelWorkbookFactory
     public IExcelWorkbook Open(string filePath) =>
         new ClosedXmlWorkbook(new XLWorkbook(filePath), filePath);
 
+    public IExcelWorkbook OpenReadOnly(string filePath) =>
+        new ClosedXmlWorkbook(new XLWorkbook(filePath), filePath);
+
     public IExcelWorkbook Create() =>
         new ClosedXmlWorkbook(new XLWorkbook());
 }
@@ -31,6 +34,8 @@ public sealed class ClosedXmlWorkbook : IExcelWorkbook
     }
 
     public bool IsOpen => !_closed;
+
+    public bool IsReadOnly => false;
 
     public int SheetCount => _workbook.Worksheets.Count;
 
@@ -60,6 +65,54 @@ public sealed class ClosedXmlWorkbook : IExcelWorkbook
 
     public string ReadTime(int sheetIndex, int row, int column) =>
         ExcelCellReader.ReadTime(_workbook.Worksheet(sheetIndex).Cell(row, column));
+
+    public object? ReadRawValue(int sheetIndex, int row, int column) =>
+        ToRawValue(_workbook.Worksheet(sheetIndex).Cell(row, column));
+
+    public object?[,]? ReadRangeValues(int sheetIndex, int firstRow, int firstColumn, int lastRow, int lastColumn)
+    {
+        var rows = lastRow - firstRow + 1;
+        var cols = lastColumn - firstColumn + 1;
+        if (rows <= 0 || cols <= 0)
+        {
+            return null;
+        }
+
+        var worksheet = _workbook.Worksheet(sheetIndex);
+        var result = new object?[rows, cols];
+        for (var r = 0; r < rows; r++)
+        {
+            for (var c = 0; c < cols; c++)
+            {
+                result[r, c] = ToRawValue(worksheet.Cell(firstRow + r, firstColumn + c));
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Преобразует значение ячейки в «сырое» CLR-значение (совпадает с тем, что
+    /// возвращает COM <c>Range.Value</c>): DateTime/строка/число/bool либо
+    /// <c>null</c> для пустых ячеек. Время — доля суток (как в Excel).
+    /// </summary>
+    private static object? ToRawValue(IXLCell cell)
+    {
+        if (cell.IsEmpty())
+        {
+            return null;
+        }
+
+        return cell.DataType switch
+        {
+            XLDataType.DateTime => cell.GetDateTime(),
+            XLDataType.TimeSpan => cell.GetTimeSpan().TotalDays,
+            XLDataType.Number => cell.GetDouble(),
+            XLDataType.Boolean => cell.GetBoolean(),
+            XLDataType.Error => null,
+            _ => cell.GetString(),
+        };
+    }
 
     public void WriteValue(int sheetIndex, int row, int column, string value) =>
         _workbook.Worksheet(sheetIndex).Cell(row, column).Value = value;

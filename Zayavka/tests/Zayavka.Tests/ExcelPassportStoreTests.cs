@@ -161,4 +161,100 @@ public sealed class ExcelPassportStoreTests : IDisposable
         Assert.Equal("Старая работа", resultSheet.Cell(2, 3).GetString());
         Assert.Equal("Новая работа", resultSheet.Cell(3, 3).GetString());
     }
+
+    [Fact]
+    public void WriteEntry_StoresDatesAsTextCells()
+    {
+        var file = Path.Combine(_dir, "текстовые даты.xlsx");
+        _store.CreateEmpty(file, new PassportWorkEntry("03.11.2025", "Создание паспорта оборудования"));
+        _store.AddWorkEntry(file, new PassportWorkEntry("05.11.2025", "Замер вибрации"));
+
+        using var workbook = new XLWorkbook(file);
+        var sheet = workbook.Worksheet("паспорт");
+
+        // Даты всегда пишутся текстом, а не превращаются в число/дату (серийный номер).
+        Assert.Equal(XLDataType.Text, sheet.Cell(2, 1).DataType);
+        Assert.Equal(XLDataType.Text, sheet.Cell(3, 1).DataType);
+        Assert.Equal("03.11.2025", sheet.Cell(2, 1).GetString());
+        Assert.Equal("05.11.2025", sheet.Cell(3, 1).GetString());
+    }
+
+    [Fact]
+    public void ReadWorkEntries_NormalizesMixedDateCellTypes()
+    {
+        var file = Path.Combine(_dir, "смешанные даты.xlsx");
+        using (var workbook = new XLWorkbook())
+        {
+            var sheet = workbook.AddWorksheet("паспорт");
+            sheet.Cell(1, 1).Value = "дата";
+            sheet.Cell(1, 3).Value = "наименование работ";
+
+            sheet.Cell(2, 1).Value = "01.11.2025";                          // текст
+            sheet.Cell(2, 3).Value = "Текст";
+            sheet.Cell(3, 1).Value = new DateTime(2025, 11, 2);             // настоящая дата Excel
+            sheet.Cell(3, 3).Value = "Дата";
+            sheet.Cell(4, 1).Value = new DateTime(2025, 11, 5).ToOADate();  // серийный номер (общий формат)
+            sheet.Cell(4, 3).Value = "Серийный номер";
+            workbook.SaveAs(file);
+        }
+
+        var entries = _store.ReadWorkEntries(file);
+
+        Assert.Equal(3, entries.Count);
+        Assert.Equal("01.11.2025", entries[0].Date);
+        Assert.Equal("02.11.2025", entries[1].Date);
+        Assert.Equal("05.11.2025", entries[2].Date);
+    }
+
+    [Fact]
+    public void AddWorkEntry_KeepsChronologyWithNumericDateCells()
+    {
+        var file = Path.Combine(_dir, "числовые даты.xlsx");
+        using (var workbook = new XLWorkbook())
+        {
+            var sheet = workbook.AddWorksheet("паспорт");
+            sheet.Cell(1, 1).Value = "дата";
+            sheet.Cell(1, 3).Value = "наименование работ";
+            sheet.Cell(2, 1).Value = new DateTime(2025, 10, 10).ToOADate();
+            sheet.Cell(2, 3).Value = "Работа 10";
+            sheet.Cell(3, 1).Value = new DateTime(2025, 10, 20).ToOADate();
+            sheet.Cell(3, 3).Value = "Работа 20";
+            workbook.SaveAs(file);
+        }
+
+        // Более ранняя дата должна встать между строками, хотя существующие даты — числа.
+        _store.AddWorkEntry(file, new PassportWorkEntry("15.10.2025", "Работа 15"));
+
+        var entries = _store.ReadWorkEntries(file);
+        Assert.Equal(3, entries.Count);
+        Assert.Equal("10.10.2025", entries[0].Date);
+        Assert.Equal("15.10.2025", entries[1].Date);
+        Assert.Equal("20.10.2025", entries[2].Date);
+    }
+
+    [Fact]
+    public void AddWorkEntry_ParsesFlexibleDateFormats_ForChronology()
+    {
+        var file = Path.Combine(_dir, "разные форматы.xlsx");
+        using (var workbook = new XLWorkbook())
+        {
+            var sheet = workbook.AddWorksheet("паспорт");
+            sheet.Cell(1, 1).Value = "дата";
+            sheet.Cell(1, 3).Value = "наименование работ";
+            sheet.Cell(2, 1).Value = "1.10.2025";     // без ведущих нулей
+            sheet.Cell(2, 3).Value = "Работа 1";
+            sheet.Cell(3, 1).Value = "15.10.2025";
+            sheet.Cell(3, 3).Value = "Работа 15";
+            workbook.SaveAs(file);
+        }
+
+        // «05.10.2025» должна встать между «1.10.2025» и «15.10.2025».
+        _store.AddWorkEntry(file, new PassportWorkEntry("05.10.2025", "Работа 5"));
+
+        var entries = _store.ReadWorkEntries(file);
+        Assert.Equal(3, entries.Count);
+        Assert.Equal("01.10.2025", entries[0].Date);
+        Assert.Equal("05.10.2025", entries[1].Date);
+        Assert.Equal("15.10.2025", entries[2].Date);
+    }
 }

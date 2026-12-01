@@ -17,6 +17,13 @@ public interface IRequestJournalService
     IReadOnlyList<RequestRecord> ImportOpenRequests();
 
     /// <summary>
+    /// Импортирует все заявки из журнала (открытые и закрытые). Каждая запись
+    /// получает статус «ОТКРЫТА» / «ЗАКРЫТА» в зависимости от заполненности
+    /// столбцов «Разрешение начальника цеха» и «Комментарий к разрешению».
+    /// </summary>
+    IReadOnlyList<RequestRecord> ImportAllRequests();
+
+    /// <summary>
     /// Читает заявку по номеру строки журнала (1-based) — актуальные данные
     /// (включая дату фактического окончания/закрытия). Возвращает <c>null</c>,
     /// если строки нет.
@@ -25,9 +32,12 @@ public interface IRequestJournalService
 
     /// <summary>
     /// Закрывает заявку: проставляет дату/время фактического окончания и
-    /// разрешение «Разрешено».
+    /// разрешение «Разрешено». Дата/время берутся (как в VBA-макросе) с
+    /// приоритетом: дата/время ввода в резерв из журнала (Y/Z), затем указанные
+    /// пользователем <paramref name="actualDate"/>/<paramref name="actualTime"/>,
+    /// затем текущие дата и время.
     /// </summary>
-    void CloseRequest(RequestRecord request);
+    void CloseRequest(RequestRecord request, string? actualDate = null, string? actualTime = null);
 
     /// <summary>
     /// Продлевает заявку: добавляет в конец журнала новую заявку с новой датой

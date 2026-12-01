@@ -1,7 +1,9 @@
 using System.Globalization;
 using Zayavka.Domain;
 using Zayavka.Domain.Abstractions;
+using Zayavka.Infrastructure.Logging;
 using Zayavka.WinForms.Dialogs;
+using Zayavka.WinForms.Theming;
 
 namespace Zayavka.WinForms.Views;
 
@@ -14,8 +16,32 @@ public sealed class ImportRequestsTabControl : UserControl
 {
     private const string AllWorkshops = "Все цеха";
 
+    /// <summary>Цех, который включается фильтром по умолчанию после импорта.</summary>
+    private const string DefaultWorkshop = "КТЦ";
+
+    private const string AllStatuses = "Все статусы";
+    private const string StatusOpen = "Открытые";
+    private const string StatusClosed = "Закрытые";
+
+    /// <summary>Интервал автообновления заявок — 5 минут (как в VBA-макросе).</summary>
+    private const int AutoRefreshIntervalMs = 5 * 60 * 1000;
+
+    /// <summary>Задержка перед повтором записи, если журнал занят (параллельное редактирование).</summary>
+    private const int JournalBusyRetryDelayMs = 5000;
+
+    /// <summary>Максимум попыток записи при занятом журнале.</summary>
+    private const int JournalBusyMaxAttempts = 3;
+
     private readonly IRequestJournalService _journal;
     private readonly IPassportRepository _passports;
+    private readonly IAppLogger _logger;
+
+    /// <summary>
+    /// Таймер автообновления: каждые 5 минут заявки молча подтягиваются из
+    /// журнала (аналог StartAutoUpdate/ScheduleNextUpdate VBA-макроса). Фильтры
+    /// и выделение сохраняются, модальные окна не показываются.
+    /// </summary>
+    private readonly System.Windows.Forms.Timer _autoRefreshTimer = new() { Interval = AutoRefreshIntervalMs };
 
     private readonly ListView _lvRequests = new()
     {
@@ -33,6 +59,14 @@ public sealed class ImportRequestsTabControl : UserControl
         Width = 160,
     };
 
+    private readonly ToolStripComboBox _cbStatus = new()
+    {
+        DropDownStyle = ComboBoxStyle.DropDownList,
+        Width = 130,
+    };
+
+    private readonly ToolStripTextBox _txtSearch = new() { Width = 180 };
+
     private readonly ToolStripStatusLabel _lblStatus = new()
     {
         Spring = true,
@@ -41,15 +75,45 @@ public sealed class ImportRequestsTabControl : UserControl
 
     private readonly List<RequestRecord> _requests = new();
 
-    public ImportRequestsTabControl(IRequestJournalService journal, IPassportRepository passports)
+    /// <summary>
+    /// Активный фильтр по оборудованию (обозначение вида «1КЭН-3»). Когда задан —
+    /// в списке показываются только заявки по этому оборудованию. <c>null</c> — все.
+    /// </summary>
+    private string? _equipmentFilter;
+
+    public ImportRequestsTabControl(
+        IRequestJournalService journal,
+        IPassportRepository passports,
+        IAppLogger? logger = null)
     {
         _journal = journal ?? throw new ArgumentNullException(nameof(journal));
         _passports = passports ?? throw new ArgumentNullException(nameof(passports));
+        _logger = logger ?? NullAppLogger.Instance;
         BuildUi();
-        Load += (_, _) => UpdateStatus(
-            string.IsNullOrEmpty(_journal.JournalPath)
-                ? "Файл журнала не выбран. Нажмите «Выбрать файл»."
-                : $"Журнал: {_journal.JournalPath}");
+
+        // Автообновление каждые 5 минут (как в VBA-макросе). Таймер работает
+        // всё время работы приложения, пока выбран журнал; если журнал не выбран —
+        // просто ждёт следующей проверки.
+        _autoRefreshTimer.Tick += (_, _) => AutoRefresh();
+        _autoRefreshTimer.Start();
+        Disposed += (_, _) => _autoRefreshTimer.Stop();
+    }
+
+    /// <summary>
+    /// Автоматический импорт заявок при открытии вкладки «Импорт заявок».
+    /// В отличие от кнопки «Импорт» не показывает модальных окон, если журнал
+    /// не выбран или файл отсутствует, — оставляет подсказку в строке состояния.
+    /// </summary>
+    public void ImportIfConfigured()
+    {
+        var path = _journal.JournalPath;
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        {
+            UpdateStatus("Файл журнала не выбран. Нажмите «Выбрать файл».");
+            return;
+        }
+
+        Import();
     }
 
     private void BuildUi()
@@ -62,6 +126,8 @@ public sealed class ImportRequestsTabControl : UserControl
         _lvRequests.Columns.Add("Объем работ", 360);
         _lvRequests.Columns.Add("Дата окончания", 100);
         _lvRequests.Columns.Add("Статус", 90);
+        _lvRequests.Columns.Add("Дата факт. окончания", 120);
+        _lvRequests.Columns.Add("Время факт. окончания", 120);
         _lvRequests.Columns.Add("Дата ввода в резерв", 130);
         _lvRequests.Columns.Add("Время ввода в резерв", 130);
 
@@ -71,6 +137,11 @@ public sealed class ImportRequestsTabControl : UserControl
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Копировать объём работ", null, (_, _) => CopyVolume());
         menu.Items.Add("Записать в паспорт", null, (_, _) => WriteToPassport());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Сортировать по оборудованию строки", null, (_, _) => FilterBySelectedEquipment());
+        menu.Items.Add("Сбросить фильтр по оборудованию", null, (_, _) => ResetEquipmentFilter());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Оборудование по цеху…", null, (_, _) => ShowEquipmentByWorkshop());
         _lvRequests.ContextMenuStrip = menu;
         _lvRequests.MouseDown += OnListMouseDown;
 
@@ -85,34 +156,45 @@ public sealed class ImportRequestsTabControl : UserControl
         toolStrip.Items.Add(new ToolStripLabel("Фильтр по цеху:"));
         _cbWorkshop.SelectedIndexChanged += (_, _) => ApplyFilter();
         toolStrip.Items.Add(_cbWorkshop);
+        toolStrip.Items.Add(new ToolStripLabel("Статус:"));
+        _cbStatus.SelectedIndexChanged += (_, _) => ApplyFilter();
+        toolStrip.Items.Add(_cbStatus);
+        toolStrip.Items.Add(new ToolStripSeparator());
+        toolStrip.Items.Add(new ToolStripLabel("Поиск:"));
+        _txtSearch.ToolTipText = "Поиск по № заявки, дате, оборудованию, объёму работ и др.";
+        _txtSearch.TextChanged += (_, _) => ApplyFilter();
+        toolStrip.Items.Add(_txtSearch);
+        toolStrip.Items.Add(new ToolStripButton("Сброс", null, (_, _) => _txtSearch.Text = string.Empty));
+        toolStrip.Items.Add(new ToolStripSeparator());
+        toolStrip.Items.Add(new ToolStripButton("Сортировать по оборудованию", null, (_, _) => FilterBySelectedEquipment()));
+        toolStrip.Items.Add(new ToolStripButton("Сбросить фильтр по оборудованию", null, (_, _) => ResetEquipmentFilter()));
+        toolStrip.Items.Add(new ToolStripSeparator());
+        toolStrip.Items.Add(new ToolStripButton("Оборудование по цеху…", null, (_, _) => ShowEquipmentByWorkshop()));
+        UiTheme.ApplyToolStrip(toolStrip);
 
         var statusStrip = new StatusStrip();
         statusStrip.Items.Add(_lblStatus);
+        UiTheme.ApplyStatusStrip(statusStrip);
 
         var buttons = new FlowLayoutPanel
         {
             Dock = DockStyle.Bottom,
-            Height = 42,
+            Height = 46,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
-            Padding = new Padding(6, 4, 6, 4),
+            Padding = new Padding(6, 6, 6, 6),
         };
-        buttons.Controls.Add(MakeButton("Закрыть заявку", CloseRequest));
-        buttons.Controls.Add(MakeButton("Продлить заявку", ExtendRequest));
-        buttons.Controls.Add(MakeButton("Копировать объём работ", CopyVolume));
-        buttons.Controls.Add(MakeButton("Записать в паспорт", WriteToPassport));
+        buttons.Controls.Add(UiTheme.CreateButton("Закрыть заявку", CloseRequest));
+        buttons.Controls.Add(UiTheme.CreateButton("Продлить заявку", ExtendRequest));
+        buttons.Controls.Add(UiTheme.CreateButton("Копировать объём работ", CopyVolume));
+        buttons.Controls.Add(UiTheme.CreateButton("Записать в паспорт", WriteToPassport, primary: true));
+        buttons.Controls.Add(UiTheme.CreateButton("Сортировать по оборудованию", FilterBySelectedEquipment));
+        buttons.Controls.Add(UiTheme.CreateButton("Сбросить фильтр по оборудованию", ResetEquipmentFilter));
 
         Controls.Add(_lvRequests);
         Controls.Add(buttons);
         Controls.Add(statusStrip);
         Controls.Add(toolStrip);
-    }
-
-    private static Button MakeButton(string text, Action onClick)
-    {
-        var button = new Button { Text = text, AutoSize = true, Height = 28, Margin = new Padding(0, 0, 6, 0) };
-        button.Click += (_, _) => onClick();
-        return button;
     }
 
     private void OnListMouseDown(object? sender, MouseEventArgs e)
@@ -133,6 +215,65 @@ public sealed class ImportRequestsTabControl : UserControl
         _lvRequests.SelectedItems.Count > 0
             ? _lvRequests.SelectedItems[0].Tag as RequestRecord
             : null;
+
+    /// <summary>
+    /// Сортирует (фильтрует) список по оборудованию выделенной заявки: в списке
+    /// остаются только строки, у которых оборудование совпадает с оборудованием
+    /// выделенной строки.
+    /// </summary>
+    private void FilterBySelectedEquipment()
+    {
+        var request = GetSelected();
+        if (request is null)
+        {
+            Warn("Выделите строку с оборудованием в списке заявок.");
+            return;
+        }
+
+        var descriptor = EquipmentDescriptor.Build(request);
+        if (descriptor.Length == 0)
+        {
+            Warn("У выделенной заявки не указано оборудование.");
+            return;
+        }
+
+        _equipmentFilter = descriptor;
+        ApplyFilter();
+        UpdateStatus($"Фильтр по оборудованию: {descriptor}.");
+    }
+
+    /// <summary>Убирает фильтр по оборудованию — показываются все заявки.</summary>
+    private void ResetEquipmentFilter()
+    {
+        if (_equipmentFilter is null)
+        {
+            return;
+        }
+
+        _equipmentFilter = null;
+        ApplyFilter();
+        UpdateStatus($"Фильтр по оборудованию снят.");
+    }
+
+    /// <summary>
+    /// Открывает отдельное окно «Оборудование по цеху»: список всего оборудования
+    /// заявок выбранного цеха с сохранением отчёта в Excel или Word. По умолчанию
+    /// в окне выбирается текущий фильтр по цеху.
+    /// </summary>
+    private void ShowEquipmentByWorkshop()
+    {
+        if (_requests.Count == 0)
+        {
+            Warn("Журнал заявок не импортирован. Сначала нажмите «Импорт».");
+            return;
+        }
+
+        var selected = _cbWorkshop.SelectedItem as string;
+        var initialWorkshop = string.Equals(selected, AllWorkshops, StringComparison.Ordinal) ? null : selected;
+
+        using var dialog = new EquipmentByWorkshopDialog(_requests, initialWorkshop, _passports);
+        dialog.ShowDialog(this);
+    }
 
     private void UpdateStatus(string message) => _lblStatus.Text = message;
 
@@ -163,38 +304,115 @@ public sealed class ImportRequestsTabControl : UserControl
         try
         {
             _journal.JournalPath = dialog.FileName;
+            _logger.Info("Выбран файл журнала заявок: " + dialog.FileName);
             UpdateStatus($"Журнал: {dialog.FileName}");
         }
         catch (Exception ex)
         {
+            _logger.Error("Ошибка сохранения пути к журналу заявок.", ex);
             Warn(ex.Message);
         }
     }
 
-    private void Import()
+    /// <summary>
+    /// Импортирует заявки из журнала. При <paramref name="autoRefresh"/>=true
+    /// (фоновое автообновление каждые 5 минут, как в VBA-макросе) фильтры и
+    /// выделение сохраняются, а ошибки показываются только в строке состояния —
+    /// без модальных окон.
+    /// </summary>
+    private void Import(bool autoRefresh = false)
     {
         var path = _journal.JournalPath;
+        _logger.Info($"Импорт заявок из журнала (autoRefresh={autoRefresh}). Файл: {(string.IsNullOrEmpty(path) ? "<не задан>" : path)}");
         if (string.IsNullOrEmpty(path) || !File.Exists(path))
         {
-            Warn("Файл журнала не найден. Выберите файл журнала заявок.");
+            if (!autoRefresh)
+            {
+                Warn("Файл журнала не найден. Выберите файл журнала заявок.");
+            }
+
             return;
         }
+
+        // Перед автообновлением запоминаем выделенную заявку, чтобы восстановить
+        // её в обновлённом списке (по номеру строки в журнале).
+        var selectedSourceRow = autoRefresh ? GetSelected()?.SourceRow ?? -1 : -1;
 
         try
         {
             _requests.Clear();
-            _requests.AddRange(_journal.ImportOpenRequests());
-            LoadWorkshopFilter();
+            _requests.AddRange(_journal.ImportAllRequests());
+
+            if (!autoRefresh)
+            {
+                _equipmentFilter = null;
+                LoadWorkshopFilter();
+                LoadStatusFilter();
+            }
+
             ApplyFilter();
-            UpdateStatus($"Импортировано открытых заявок: {_requests.Count}");
+            _logger.Info($"Импорт завершён: заявок {_requests.Count}.");
+
+            if (autoRefresh)
+            {
+                RestoreSelection(selectedSourceRow);
+                UpdateStatus($"Автообновление: {DateTime.Now:HH:mm:ss}, заявок: {_requests.Count}. " +
+                             "Следующая проверка через 5 минут.");
+            }
+            else
+            {
+                UpdateStatus($"Импортировано заявок: {_requests.Count}");
+            }
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this,
-                "Не удалось прочитать журнал.\n\n" + ex.Message +
-                "\n\nУбедитесь, что Microsoft Excel установлен, и повторите попытку.",
-                "Ошибка импорта", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            UpdateStatus("Ошибка импорта журнала.");
+            _logger.Error("Ошибка импорта журнала заявок.", ex);
+            if (!autoRefresh)
+            {
+                MessageBox.Show(this,
+                    "Не удалось прочитать журнал.\n\n" + ex.Message +
+                    "\n\nУбедитесь, что Microsoft Excel установлен, и повторите попытку.",
+                    "Ошибка импорта", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+
+            UpdateStatus(autoRefresh
+                ? "Ошибка автообновления: " + ex.Message
+                : "Ошибка импорта журнала.");
+        }
+    }
+
+    /// <summary>
+    /// Фоновое автообновление (каждые 5 минут): молча подтягивает заявки из
+    /// журнала, если он выбран. При отсутствии журнала просто ожидает следующей
+    /// проверки — модальные окна не показываются.
+    /// </summary>
+    private void AutoRefresh()
+    {
+        var path = _journal.JournalPath;
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        {
+            return;
+        }
+
+        Import(autoRefresh: true);
+    }
+
+    /// <summary>Восстанавливает выделение заявки по номеру строки журнала.</summary>
+    private void RestoreSelection(int sourceRow)
+    {
+        if (sourceRow < 0)
+        {
+            return;
+        }
+
+        foreach (ListViewItem item in _lvRequests.Items)
+        {
+            if (item.Tag is RequestRecord request && request.SourceRow == sourceRow)
+            {
+                item.Selected = true;
+                item.EnsureVisible();
+                return;
+            }
         }
     }
 
@@ -214,19 +432,45 @@ public sealed class ImportRequestsTabControl : UserControl
             _cbWorkshop.Items.Add(workshop);
         }
 
-        if (_cbWorkshop.Items.Count > 0)
-        {
-            _cbWorkshop.SelectedIndex = 0;
-        }
+        // По умолчанию включаем фильтр по цеху «КТЦ», если такой цех есть в
+        // журнале; иначе — «Все цеха».
+        var defaultItem = _cbWorkshop.Items
+            .Cast<string>()
+            .FirstOrDefault(w => string.Equals(w, DefaultWorkshop, StringComparison.OrdinalIgnoreCase));
+
+        _cbWorkshop.SelectedItem = defaultItem ?? _cbWorkshop.Items[0];
+    }
+
+    private void LoadStatusFilter()
+    {
+        _cbStatus.Items.Clear();
+        _cbStatus.Items.Add(AllStatuses);
+        _cbStatus.Items.Add(StatusOpen);
+        _cbStatus.Items.Add(StatusClosed);
+        _cbStatus.SelectedIndex = 0;
     }
 
     private void ApplyFilter()
     {
-        var filter = _cbWorkshop.SelectedItem as string;
-        if (string.IsNullOrEmpty(filter))
+        var workshopFilter = _cbWorkshop.SelectedItem as string;
+        if (string.IsNullOrEmpty(workshopFilter))
         {
-            filter = AllWorkshops;
+            workshopFilter = AllWorkshops;
         }
+
+        var statusFilter = _cbStatus.SelectedItem as string;
+        if (string.IsNullOrEmpty(statusFilter))
+        {
+            statusFilter = AllStatuses;
+        }
+
+        var equipmentFilter = _equipmentFilter;
+        if (string.IsNullOrEmpty(equipmentFilter))
+        {
+            equipmentFilter = null;
+        }
+
+        var searchText = _txtSearch.Text.Trim();
 
         _lvRequests.BeginUpdate();
         try
@@ -235,8 +479,30 @@ public sealed class ImportRequestsTabControl : UserControl
 
             foreach (var request in _requests)
             {
-                if (filter != AllWorkshops &&
-                    !string.Equals(request.Workshop, filter, StringComparison.OrdinalIgnoreCase))
+                if (workshopFilter != AllWorkshops &&
+                    !string.Equals(request.Workshop, workshopFilter, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var isOpen = StatusMatchesOpen(request.Status);
+                if (statusFilter == StatusOpen && !isOpen)
+                {
+                    continue;
+                }
+
+                if (statusFilter == StatusClosed && isOpen)
+                {
+                    continue;
+                }
+
+                if (equipmentFilter is not null &&
+                    !string.Equals(EquipmentDescriptor.Build(request), equipmentFilter, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (searchText.Length > 0 && !RequestMatches(request, searchText))
                 {
                     continue;
                 }
@@ -249,6 +515,8 @@ public sealed class ImportRequestsTabControl : UserControl
                 item.SubItems.Add(request.Volume);
                 item.SubItems.Add(request.EndDate);
                 item.SubItems.Add(request.Status);
+                item.SubItems.Add(request.ActualDate);
+                item.SubItems.Add(request.ActualTime);
                 item.SubItems.Add(request.ReserveDate);
                 item.SubItems.Add(request.ReserveTime);
                 _lvRequests.Items.Add(item);
@@ -258,7 +526,35 @@ public sealed class ImportRequestsTabControl : UserControl
         {
             _lvRequests.EndUpdate();
         }
+
+        _lblStatus.Text = searchText.Length > 0
+            ? $"Поиск «{searchText}»: найдено {_lvRequests.Items.Count} из {_requests.Count}"
+            : $"Заявок: {_requests.Count}, показано: {_lvRequests.Items.Count}";
     }
+
+    /// <summary>Совпадает ли заявка с поисковым запросом (подстрока в любом поле).</summary>
+    private static bool RequestMatches(RequestRecord request, string query) =>
+        Contains(request.Number, query) ||
+        Contains(request.DateStr, query) ||
+        Contains(request.Prefix, query) ||
+        Contains(request.Name, query) ||
+        Contains(request.Equipment, query) ||
+        Contains(request.Volume, query) ||
+        Contains(request.EndDate, query) ||
+        Contains(request.Status, query) ||
+        Contains(request.ActualDate, query) ||
+        Contains(request.ActualTime, query) ||
+        Contains(request.ReserveDate, query) ||
+        Contains(request.ReserveTime, query) ||
+        Contains(request.Workshop, query);
+
+    /// <summary>Содержит ли строка искомый текст (без учёта регистра).</summary>
+    private static bool Contains(string? value, string query) =>
+        value is not null && value.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+
+    /// <summary>Соответствует ли статус заявки «Открытой» (не закрытая, не продлённая).</summary>
+    private static bool StatusMatchesOpen(string status) =>
+        string.Equals(status, "ОТКРЫТА", StringComparison.Ordinal);
 
     private void OpenJournal()
     {
@@ -283,7 +579,79 @@ public sealed class ImportRequestsTabControl : UserControl
         }
     }
 
-    private void CloseRequest()
+    /// <summary>
+    /// Выполняет запись в журнал. Если журнал занят параллельным редактированием
+    /// (бросается <see cref="JournalBusyException"/> — файл открыт в Excel на запись
+    /// другим пользователем), показывает предупреждение и автоматически повторяет
+    /// операцию через несколько секунд. Возвращает <c>true</c> при успехе; при
+    /// исчерпании попыток — <c>false</c>. Прочие ошибки пробрасываются вызывающему коду.
+    /// Перед каждой попыткой заново читаются свежие данные заявки
+    /// (<paramref name="getRequest"/>), чтобы не писать по устаревшей строке.
+    /// </summary>
+    private async Task<bool> RunJournalWriteAsync(
+        string actionName,
+        Func<RequestRecord?> getRequest,
+        Action<RequestRecord> write)
+    {
+        for (var attempt = 1; attempt <= JournalBusyMaxAttempts; attempt++)
+        {
+            _logger.Info($"Попытка {attempt}/{JournalBusyMaxAttempts}: {actionName}.");
+
+            try
+            {
+                var request = getRequest();
+                if (request is null)
+                {
+                    return false;
+                }
+
+                write(request);
+                _logger.Info($"«{actionName}» выполнено успешно.");
+
+                return true;
+            }
+            catch (JournalBusyException ex)
+            {
+                _logger.Warn($"Журнал занят при «{actionName}»: {ex.Message}");
+
+                if (attempt == JournalBusyMaxAttempts)
+                {
+                    MessageBox.Show(this,
+                        $"Журнал занят — не удалось {actionName} после {attempt} попыток.\n\n{ex.Message}\n\n" +
+                        "Убедитесь, что другие пользователи закрыли журнал, и повторите операцию.",
+                        "Журнал занят", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    UpdateStatus("Журнал занят: " + ex.Message);
+                    return false;
+                }
+
+                if (attempt == 1)
+                {
+                    UpdateStatus($"Журнал занят (параллельное редактирование). " +
+                                 $"Повтор «{actionName}» через {JournalBusyRetryDelayMs / 1000} с…");
+                    MessageBox.Show(this,
+                        $"Журнал сейчас занят — его редактируют в Excel.\n\n" +
+                        $"Автоматически повторю попытку «{actionName}» через {JournalBusyRetryDelayMs / 1000} секунд.",
+                        "Журнал занят", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                else
+                {
+                    UpdateStatus($"Журнал занят. Повтор «{actionName}» (попытка {attempt}/{JournalBusyMaxAttempts})…");
+                }
+
+                await Task.Delay(JournalBusyRetryDelayMs);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error($"Ошибка при «{actionName}»: неожиданное исключение.", ex);
+                throw;
+            }
+
+        }
+
+        return false;
+    }
+
+    private async void CloseRequest()
     {
         var request = GetSelected();
         if (request is null)
@@ -298,9 +666,32 @@ public sealed class ImportRequestsTabControl : UserControl
             return;
         }
 
+        // Свежие данные заявки: ключевые значения (дата ввода в резерв и пр.)
+        // могли измениться после импорта.
+        var fresh = _journal.ReadRequest(request.SourceRow) ?? request;
+
+        // Дата/время фактического окончания — как в VBA-макросе (колонки K/L
+        // рабочего листа): пользователь может их указать, но приоритет остаётся
+        // за датой ввода в резерв из журнала (Y/Z).
+        using var dialog = new CloseRequestDialog(fresh, fresh.ReserveDate, fresh.ReserveTime);
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
         try
         {
-            _journal.CloseRequest(request);
+            // При параллельном редактировании журнала покажем предупреждение
+            // и повторим операцию через несколько секунд.
+            var ok = await RunJournalWriteAsync("закрыть заявку",
+                () => _journal.ReadRequest(request.SourceRow) ?? request,
+                r => _journal.CloseRequest(r, dialog.ActualDateText, dialog.ActualTimeText));
+
+            if (!ok)
+            {
+                return;
+            }
+
             request.Status = "ЗАКРЫТА";
             ApplyFilter();
             UpdateStatus($"Заявка №{request.Number} успешно закрыта.");
@@ -309,6 +700,8 @@ public sealed class ImportRequestsTabControl : UserControl
         }
         catch (Exception ex)
         {
+            _logger.Error("Ошибка закрытия заявки в журнале.", ex);
+
             MessageBox.Show(this,
                 "Не удалось закрыть заявку в журнале.\n\n" + ex.Message +
                 "\n\nУбедитесь, что Microsoft Excel установлен, и повторите попытку.",
@@ -316,7 +709,7 @@ public sealed class ImportRequestsTabControl : UserControl
         }
     }
 
-    private void ExtendRequest()
+    private async void ExtendRequest()
     {
         var request = GetSelected();
         if (request is null)
@@ -347,14 +740,22 @@ public sealed class ImportRequestsTabControl : UserControl
         // Как в исходном проекте: дата для журнала пишется в формате dd.MM.yy.
         var newEndDateStr = newEndDate.ToString("dd.MM.yy", CultureInfo.InvariantCulture);
 
+        string? newNumber = null;
         try
         {
             // Продлеваем именно выделенную заявку: берём свежие данные по её строке
             // в журнале (строка могла измениться после импорта, например, добавилась
-            // дата закрытия), иначе — данные из импорта.
-            var fresh = _journal.ReadRequest(request.SourceRow) ?? request;
+            // дата закрытия), иначе — данные из импорта. При параллельном
+            // редактировании журнала операция повторится через несколько секунд.
+            var ok = await RunJournalWriteAsync("продлить заявку",
+                () => _journal.ReadRequest(request.SourceRow) ?? request,
+                r => newNumber = _journal.ExtendRequest(r, newEndDateStr));
 
-            var newNumber = _journal.ExtendRequest(fresh, newEndDateStr);
+            if (!ok)
+            {
+                return;
+            }
+
             request.Status = "ПРОДЛЕНА";
             ApplyFilter();
             UpdateStatus($"Заявка успешно продлена! Новый номер: {newNumber}");
@@ -363,6 +764,7 @@ public sealed class ImportRequestsTabControl : UserControl
         }
         catch (Exception ex)
         {
+            _logger.Error("Ошибка продления заявки в журнале.", ex);
             MessageBox.Show(this,
                 "Не удалось продлить заявку в журнале.\n\n" + ex.Message +
                 "\n\nУбедитесь, что Microsoft Excel установлен, и повторите попытку.",
@@ -437,8 +839,16 @@ public sealed class ImportRequestsTabControl : UserControl
                 $"\nДата записи: {entry.Date}",
                 "Паспорт оборудования", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
+        catch (DuplicatePassportWorkException ex)
+        {
+            // Такая запись (дата, объём работ, сроки выполнения) уже есть в паспорте.
+            UpdateStatus(ex.Message);
+            MessageBox.Show(this, ex.Message, "Паспорт оборудования",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
         catch (Exception ex)
         {
+            _logger.Error("Ошибка записи объёма работ в паспорт оборудования.", ex);
             MessageBox.Show(this,
                 "Не удалось записать в паспорт.\n\n" + ex.Message +
                 "\n\nУбедитесь, что Microsoft Excel установлен, и повторите попытку.",
@@ -448,7 +858,7 @@ public sealed class ImportRequestsTabControl : UserControl
 
     private PassportRecord? ResolvePassport(RequestRecord request)
     {
-        var descriptor = BuildEquipmentDescriptor(request);
+        var descriptor = EquipmentDescriptor.Build(request);
         var matches = descriptor.Length > 0
             ? _passports.FindByEquipment(descriptor)
             : new List<PassportRecord>();
@@ -494,21 +904,6 @@ public sealed class ImportRequestsTabControl : UserControl
             EndDate = Combine(endDate, endTime),
             RequestNumber = request.Number.Trim(),
         };
-    }
-
-    /// <summary>Обозначение оборудования из заявки, например «1КЭН-3».</summary>
-    private static string BuildEquipmentDescriptor(RequestRecord request)
-    {
-        var prefix = request.Prefix.Trim();
-        var name = request.Name.Trim();
-        var number = request.Equipment.Trim();
-
-        if (name.Length > 0 && number.Length > 0)
-        {
-            return $"{prefix}{name}-{number}";
-        }
-
-        return (prefix + name + number).Trim();
     }
 
     private static string Combine(string? date, string? time)

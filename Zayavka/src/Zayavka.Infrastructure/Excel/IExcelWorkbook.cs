@@ -10,6 +10,12 @@ public interface IExcelWorkbook : IDisposable
     /// <summary>Открыта ли книга.</summary>
     bool IsOpen { get; }
 
+    /// <summary>
+    /// Книга открыта только для чтения: сохранение через <see cref="Save"/>
+    /// не сможет записать изменения в файл (Excel молча этого не делает).
+    /// </summary>
+    bool IsReadOnly { get; }
+
     /// <summary>Количество листов в книге.</summary>
     int SheetCount { get; }
 
@@ -36,6 +42,18 @@ public interface IExcelWorkbook : IDisposable
 
     /// <summary>Читает значение ячейки как время HH:mm.</summary>
     string ReadTime(int sheetIndex, int row, int column);
+
+    /// <summary>Читает «сырое» значение ячейки (DateTime / число / строка / <c>null</c>).</summary>
+    object? ReadRawValue(int sheetIndex, int row, int column);
+
+    /// <summary>
+    /// Читает прямоугольный диапазон листа одним запросом как массив «сырых»
+    /// значений ячеек (DateTime/число/строка/<c>null</c> для пустых). Индексы
+    /// результата 0-based: <c>[0, 0]</c> соответствует ячейке
+    /// <c>(firstRow, firstColumn)</c>. Возвращает <c>null</c>, если диапазон пуст.
+    /// Нужен для быстрого импорта большого журнала без поячейных COM-вызовов.
+    /// </summary>
+    object?[,]? ReadRangeValues(int sheetIndex, int firstRow, int firstColumn, int lastRow, int lastColumn);
 
     /// <summary>Пишет значение как текст (без локального разбора, формат ячейки не меняется).</summary>
     void WriteValue(int sheetIndex, int row, int column, string value);
@@ -67,6 +85,15 @@ public interface IExcelWorkbookFactory
 {
     /// <summary>Открывает существующий файл (переиспользует уже открытую в Excel книгу).</summary>
     IExcelWorkbook Open(string filePath);
+
+    /// <summary>
+    /// Открывает существующий файл только для чтения (для чтения/импорта).
+    /// Если книга уже открыта в работающем Excel — она переиспользуется
+    /// независимо от режима (чтение подходит и для read-only книги); иначе файл
+    /// открывается read-only копией, что не требует права на запись и не мешает
+    /// другим пользователям, держащим журнал открытым.
+    /// </summary>
+    IExcelWorkbook OpenReadOnly(string filePath);
 
     /// <summary>Создаёт новую пустую книгу.</summary>
     IExcelWorkbook Create();

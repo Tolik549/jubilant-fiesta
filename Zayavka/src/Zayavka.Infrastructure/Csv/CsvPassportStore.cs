@@ -188,8 +188,24 @@ public sealed class CsvPassportStore : IPassportStore
         return dataLines.Count;
     }
 
-    private static bool TryParseDate(string value, out DateTime date) =>
-        DateTime.TryParseExact(value, "dd.MM.yyyy", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+    /// <summary>
+    /// Разбирает дату из текста в разных форматах («дд.ММ.гггг», «д.М.гггг», «дд.ММ.гг»),
+    /// чтобы даты без ведущих нулей тоже корректно сравнивались при хронологической вставке.
+    /// </summary>
+    private static bool TryParseDate(string value, out DateTime date)
+    {
+        var text = (value ?? string.Empty).Trim();
+        if (text.Length == 0)
+        {
+            date = default;
+            return false;
+        }
+
+        var formats = new[] { "dd.MM.yyyy", "d.M.yyyy", "dd.MM.yy", "d.M.yy" };
+        return DateTime.TryParseExact(text, formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out date)
+               || DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out date)
+               || DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out date);
+    }
 
     private static Encoding CreateEncoding()
     {

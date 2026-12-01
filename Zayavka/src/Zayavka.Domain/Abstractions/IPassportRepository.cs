@@ -17,7 +17,9 @@ public interface IPassportRepository
 
 
     /// <summary>
-    /// Создаёт новый паспорт (папку + файл Excel <c>паспорт.xlsx</c> со стартовой записью).
+    /// Создаёт новый паспорт: папку «Паспорт на &lt;оборудование&gt;», внутри —
+    /// файл Excel «&lt;оборудование&gt;.xlsx» со стартовой записью и подпапки
+    /// «Вибрация»/«Документы».
     /// </summary>
     bool TryCreateNew(string name, out PassportRecord? record, out string? error);
 

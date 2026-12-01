@@ -1,4 +1,5 @@
 using Zayavka.Domain;
+using Zayavka.WinForms.Theming;
 
 namespace Zayavka.WinForms.Dialogs;
 
@@ -48,6 +49,8 @@ internal sealed class PassportPickerDialog : Form
         };
         var cancel = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel, AutoSize = true };
         var ok = new Button { Text = "Выбрать", DialogResult = DialogResult.OK, AutoSize = true };
+        UiTheme.StyleButton(ok, primary: true);
+        UiTheme.StyleButton(cancel);
         buttons.Controls.Add(cancel);
         buttons.Controls.Add(ok);
 

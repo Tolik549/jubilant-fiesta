@@ -50,6 +50,8 @@ public sealed class ExcelJournalServiceTests : IDisposable
         sheet.Cell(1, 14).Value = "Дата окончания";
         sheet.Cell(1, 23).Value = "Разрешение";
         sheet.Cell(1, 24).Value = "Комментарий";
+        sheet.Cell(1, 25).Value = "Дата ввода в резерв";
+        sheet.Cell(1, 26).Value = "Время ввода в резерв";
 
         var row = 2;
         foreach (var item in rows)
@@ -79,6 +81,66 @@ public sealed class ExcelJournalServiceTests : IDisposable
         return path;
     }
 
+    /// <summary>
+    /// Создаёт журнал с заполненной колонкой «Дата/Время ввода в резерв» (Y/Z).
+    /// </summary>
+    private string CreateJournalWithReserve(
+        params (int Number, string Workshop, string Volume, string Permission, string Comment, string ReserveDate, string ReserveTime)[] rows)
+    {
+        var path = Path.Combine(_root, "Журнал.xlsx");
+
+        using var workbook = new XLWorkbook();
+        var sheet = workbook.AddWorksheet("Заявки");
+        sheet.Cell(1, 1).Value = "Номер заявки";
+        sheet.Cell(1, 4).Value = "Цех";
+        sheet.Cell(1, 5).Value = "Префикс";
+        sheet.Cell(1, 6).Value = "Наименование";
+        sheet.Cell(1, 7).Value = "Номер";
+        sheet.Cell(1, 11).Value = "Объем работ";
+        sheet.Cell(1, 14).Value = "Дата окончания";
+        sheet.Cell(1, 23).Value = "Разрешение";
+        sheet.Cell(1, 24).Value = "Комментарий";
+        sheet.Cell(1, 25).Value = "Дата ввода в резерв";
+        sheet.Cell(1, 26).Value = "Время ввода в резерв";
+
+        var row = 2;
+        foreach (var item in rows)
+        {
+            sheet.Cell(row, 1).Value = item.Number.ToString();
+            sheet.Cell(row, 2).Value = "01.01.2025";
+            sheet.Cell(row, 4).Value = item.Workshop;
+            sheet.Cell(row, 5).Value = "1";
+            sheet.Cell(row, 6).Value = "КЭН";
+            sheet.Cell(row, 7).Value = "3";
+            sheet.Cell(row, 11).Value = item.Volume;
+            sheet.Cell(row, 14).Value = "15.01.2025";
+            if (item.Permission.Length > 0)
+            {
+                sheet.Cell(row, 23).Value = item.Permission;
+            }
+
+            if (item.Comment.Length > 0)
+            {
+                sheet.Cell(row, 24).Value = item.Comment;
+            }
+
+            if (item.ReserveDate.Length > 0)
+            {
+                sheet.Cell(row, 25).Value = item.ReserveDate;
+            }
+
+            if (item.ReserveTime.Length > 0)
+            {
+                sheet.Cell(row, 26).Value = item.ReserveTime;
+            }
+
+            row++;
+        }
+
+        workbook.SaveAs(path);
+        return path;
+    }
+
     [Fact]
     public void ImportOpenRequests_ReturnsOnlyOpenRows()
     {
@@ -97,6 +159,36 @@ public sealed class ExcelJournalServiceTests : IDisposable
         Assert.Equal("ТО насоса", request.Volume);
         Assert.Equal("ОТКРЫТА", request.Status);
         Assert.Equal(2, request.SourceRow);
+    }
+
+    [Fact]
+    public void ImportAllRequests_ReturnsOpenAndClosedRows()
+    {
+        var path = CreateJournal(
+            (70, "КТЦ", "ТО насоса", "", ""),
+            (71, "ЭЦ", "ТО ЭД", "Разрешено", ""),
+            (72, "ЭЦ", "Замена", "", "продлено"));
+        _config.SetJournalPath(path);
+        var service = CreateService();
+
+        var requests = service.ImportAllRequests();
+
+        Assert.Equal(3, requests.Count);
+        Assert.Equal("70", requests[0].Number);
+        Assert.Equal("ОТКРЫТА", requests[0].Status);
+        Assert.Equal("71", requests[1].Number);
+        Assert.Equal("ЗАКРЫТА", requests[1].Status);
+        Assert.Equal("72", requests[2].Number);
+        Assert.Equal("ЗАКРЫТА", requests[2].Status);
+    }
+
+    [Fact]
+    public void ImportAllRequests_MissingFile_ReturnsEmpty()
+    {
+        _config.SetJournalPath(Path.Combine(_root, "нет_файла.xlsx"));
+        var service = CreateService();
+
+        Assert.Empty(service.ImportAllRequests());
     }
 
     [Fact]
@@ -129,6 +221,62 @@ public sealed class ExcelJournalServiceTests : IDisposable
     }
 
     [Fact]
+    public void CloseRequest_UsesReserveDatesOverUserValues()
+    {
+        // В журнале заполнена дата/время ввода в резерв (Y/Z). Как в VBA-макросе,
+        // они имеют приоритет над значениями, указанными пользователем.
+        var path = CreateJournalWithReserve(
+            (70, "КТЦ", "ТО насоса", "", "", "05.11.25", "13:45"));
+        _config.SetJournalPath(path);
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        service.CloseRequest(request, "06.11.2025", "14:30");
+
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        Assert.Equal("Разрешено", sheet.Cell(2, 23).GetString());
+        Assert.Equal("05.11.25", sheet.Cell(2, 21).GetString());
+        Assert.Equal("13:45", sheet.Cell(2, 22).GetString());
+    }
+
+    [Fact]
+    public void CloseRequest_WithUserDateAndTime_WritesUserValues()
+    {
+        // Резерва нет — используются дата/время, указанные пользователем
+        // (в макросе — колонки K/L рабочего листа). Дата приводится к виду dd.MM.yy.
+        var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
+        _config.SetJournalPath(path);
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        service.CloseRequest(request, "06.11.2025", "14:30");
+
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        Assert.Equal("Разрешено", sheet.Cell(2, 23).GetString());
+        Assert.Equal("06.11.25", sheet.Cell(2, 21).GetString());
+        Assert.Equal("14:30", sheet.Cell(2, 22).GetString());
+    }
+
+    [Fact]
+    public void CloseRequest_WithUserDateOnly_TimeFallsBackToNow()
+    {
+        // Указана только дата — время берётся текущее (как в макросе).
+        var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
+        _config.SetJournalPath(path);
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        service.CloseRequest(request, actualDate: "06.11.2025");
+
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        Assert.Equal("06.11.25", sheet.Cell(2, 21).GetString());
+        Assert.Equal("10:30", sheet.Cell(2, 22).GetString());
+    }
+
+    [Fact]
     public void ExtendRequest_AddsNewRowWithNextNumber()
     {
         var path = CreateJournal(
@@ -153,6 +301,223 @@ public sealed class ExcelJournalServiceTests : IDisposable
 
         // В исходной заявке появился комментарий-ссылка.
         Assert.Equal("Заявка продлена. См. заявку №73", sheet.Cell(2, 24).GetString());
+    }
+
+    [Fact]
+    public void ExtendRequest_KeepsPreviousRow_AndUsesNewSignature()
+    {
+        // Заявка №70 уже продлена (в журнале строка 3 — продление №73 со старой
+        // пометкой). Повторное продление НЕ удаляет строку 3, а добавляет новую
+        // строку: старую подпись убирает и вставляет подпись нового продления.
+        var path = CreateJournal(
+            (70, "КТЦ", "ТО насоса", "", ""),
+            (73, "КТЦ", "ТО насоса (Продление заявки №70)", "Разрешено", ""));
+        _config.SetJournalPath(path);
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        var newNumber = service.ExtendRequest(request, "20.02.25");
+
+        Assert.Equal("74", newNumber);
+
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+
+        // Предыдущее продление (строка 3) остаётся на месте, новая заявка (4)
+        // не копирует старую подпись, а содержит только подпись нового продления.
+        Assert.Equal(4, sheet.LastRowUsed()!.RowNumber());
+        Assert.Equal("73", sheet.Cell(3, 1).GetString());
+        Assert.Equal("ТО насоса (Продление заявки №70)", sheet.Cell(3, 11).GetString());
+
+        Assert.Equal("74", sheet.Cell(4, 1).GetString());
+        Assert.Equal("20.02.25", sheet.Cell(4, 14).GetString());
+        Assert.Equal("ТО насоса (Продление заявки №70)", sheet.Cell(4, 11).GetString());
+        Assert.Equal("Заявка продлена. См. заявку №74", sheet.Cell(2, 24).GetString());
+    }
+
+    [Fact]
+    public void ImportOpenRequests_LargeJournal_ImportsAllRows()
+    {
+        // Большой журнал (1500 заявок): импорт читается за один проход (ClosedXML)
+        // и возвращает все открытые заявки без потерь.
+        var rows = new List<(int Number, string Workshop, string Volume, string Permission, string Comment)>();
+        for (var i = 1; i <= 1500; i++)
+        {
+            rows.Add((i, "КТЦ", "ТО", "", ""));
+        }
+
+        var path = CreateJournal(rows.ToArray());
+        _config.SetJournalPath(path);
+        var service = CreateService();
+
+        var requests = service.ImportOpenRequests();
+
+        Assert.Equal(1500, requests.Count);
+        Assert.Equal("1", requests[0].Number);
+        Assert.Equal("1500", requests[^1].Number);
+        Assert.All(requests, r => Assert.Equal("КТЦ", r.Workshop));
+    }
+
+    [Fact]
+    public void ImportOpenRequests_FallsBackToLiveWorkbook_WhenFileLockedByExcel()
+    {
+        // Журнал открыт в Excel (файл занят): чтение ClosedXML даёт сбой и импорт
+        // переключается на «живую» открытую книгу Excel (в тесте — замок + копия).
+        var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
+        _config.SetJournalPath(path);
+
+        // «Живой Excel»: книга уже загружена в Excel (до блокировки файла)
+        // и читается в обход блокировки.
+        var liveCopy = new XLWorkbook(path);
+
+        // Занятый файл: запрещаем общий доступ — как если бы файл держал Excel.
+        using var exclusive = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+        var factory = new FakeLiveWorkbookFactory(liveCopy);
+        var service = new ExcelJournalService(
+            _config, factory, () => new DateTime(2025, 11, 3, 10, 30, 0));
+
+        var requests = service.ImportOpenRequests();
+
+        var request = Assert.Single(requests);
+        Assert.Equal("70", request.Number);
+        Assert.Equal("ТО насоса", request.Volume);
+        Assert.Equal(2, request.SourceRow);
+    }
+
+    [Fact]
+    public void ImportAllRequests_ReadsOpenJournal_EvenWhenWritableCopyUnavailable()
+    {
+        // Журнал открыт в Excel (файл занят), а записываемую копию получить нельзя
+        // (Open → ошибка). Раньше импорт падал «Не удалось открыть для записи»;
+        // теперь чтение идёт через OpenReadOnly — открытую/read-only книгу, поэтому
+        // импорт работает с открытым журналом, как в VBA-макросе.
+        var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
+        _config.SetJournalPath(path);
+
+        var liveCopy = new XLWorkbook(path);
+        using var exclusive = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+        var factory = new WriteUnavailableFactory(liveCopy);
+        var service = new ExcelJournalService(
+            _config, factory, () => new DateTime(2025, 11, 3, 10, 30, 0));
+
+        var requests = service.ImportAllRequests();
+
+        var request = Assert.Single(requests);
+        Assert.Equal("70", request.Number);
+        Assert.Equal("ОТКРЫТА", request.Status);
+    }
+
+    [Fact]
+    public void ClosedXmlWorkbook_ReadRangeValues_ReturnsRawCellValues()
+    {
+        var path = Path.Combine(_root, "Range.xlsx");
+        using (var workbook = new XLWorkbook())
+        {
+            var sheet = workbook.AddWorksheet("Лист1");
+            sheet.Cell(1, 1).Value = "текст";
+            sheet.Cell(2, 1).Value = 42;
+            sheet.Cell(3, 1).Value = new DateTime(2025, 11, 3, 10, 30, 0);
+            workbook.SaveAs(path);
+        }
+
+        using var wb = new ClosedXmlWorkbook(new XLWorkbook(path), path);
+        var grid = wb.ReadRangeValues(1, 2, 1, 3, 1);
+
+        Assert.NotNull(grid);
+        Assert.Equal(42.0, Assert.IsType<double>(grid![0, 0]));
+        Assert.Equal(new DateTime(2025, 11, 3), Assert.IsType<DateTime>(grid[1, 0]).Date);
+        Assert.Null(wb.ReadRangeValues(1, 5, 1, 4, 1)); // некорректный диапазон
+    }
+
+    [Fact]
+    public void CloseRequest_ThrowsWhenJournalOpenReadOnly()
+    {
+        // Журнал открыт только для чтения (файл занят другим пользователем):
+        // раньше программа «отчитывалась об успехе», но Excel молча не сохранял
+        // файл. Теперь операция завершается явной ошибкой.
+        var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
+        _config.SetJournalPath(path);
+
+        var service = new ExcelJournalService(_config, new ReadOnlyWorkbookFactory(),
+            () => new DateTime(2025, 11, 3, 10, 30, 0));
+        var request = service.ImportOpenRequests().Single();
+
+        var ex = Assert.Throws<JournalBusyException>(() => service.CloseRequest(request));
+        Assert.Contains("только для чтения", ex.Message);
+    }
+
+    /// <summary>«Живой Excel»: книга уже открыта в Excel (загружена в память).</summary>
+    private sealed class FakeLiveWorkbookFactory : IExcelWorkbookFactory
+    {
+        private readonly XLWorkbook _workbook;
+
+        public FakeLiveWorkbookFactory(XLWorkbook workbook) => _workbook = workbook;
+
+        public IExcelWorkbook Open(string filePath) =>
+            new ClosedXmlWorkbook(_workbook, filePath);
+
+        public IExcelWorkbook OpenReadOnly(string filePath) =>
+            new ClosedXmlWorkbook(_workbook, filePath);
+
+        public IExcelWorkbook Create() => new ClosedXmlWorkbook(new XLWorkbook());
+    }
+
+    /// <summary>Фабрика книги, открытой в Excel «только для чтения».</summary>
+    private sealed class ReadOnlyWorkbookFactory : IExcelWorkbookFactory
+    {
+        public IExcelWorkbook Open(string filePath) => new ReadOnlyWorkbook();
+
+        public IExcelWorkbook OpenReadOnly(string filePath) => new ReadOnlyWorkbook();
+
+        public IExcelWorkbook Create() => new ReadOnlyWorkbook();
+    }
+
+    /// <summary>
+    /// Фабрика, у которой записываемая копия недоступна (журнал открыт в Excel
+    /// и не даёт открыть файл на запись), но чтение работает через
+    /// <c>OpenReadOnly</c> — «живую» открытую книгу.
+    /// </summary>
+    private sealed class WriteUnavailableFactory : IExcelWorkbookFactory
+    {
+        private readonly XLWorkbook _liveCopy;
+
+        public WriteUnavailableFactory(XLWorkbook liveCopy) => _liveCopy = liveCopy;
+
+        public IExcelWorkbook Open(string filePath) =>
+            throw new InvalidOperationException("Записываемая копия недоступна — журнал открыт в Excel.");
+
+        public IExcelWorkbook OpenReadOnly(string filePath) =>
+            new ClosedXmlWorkbook(_liveCopy, filePath);
+
+        public IExcelWorkbook Create() => new ClosedXmlWorkbook(new XLWorkbook());
+    }
+
+    private sealed class ReadOnlyWorkbook : IExcelWorkbook
+    {
+        public bool IsOpen => true;
+        public bool IsReadOnly => true;
+        public int SheetCount => 1;
+        public string? SheetName(int sheetIndex) => sheetIndex == 1 ? "Журнал" : null;
+        public int FindSheetIndex(string name) => 1;
+        public int AddSheet(string name) => 1;
+        public void RenameSheet(int sheetIndex, string name) { }
+        public void DeleteSheet(int sheetIndex) { }
+        public int LastRowUsed(int sheetIndex) => 2;
+        public string ReadText(int sheetIndex, int row, int column) => string.Empty;
+        public string ReadTime(int sheetIndex, int row, int column) => string.Empty;
+        public object? ReadRawValue(int sheetIndex, int row, int column) => null;
+        public object?[,]? ReadRangeValues(int sheetIndex, int firstRow, int firstColumn, int lastRow, int lastColumn) =>
+            new object?[lastRow - firstRow + 1, lastColumn - firstColumn + 1];
+        public void WriteValue(int sheetIndex, int row, int column, string value) { }
+        public void WriteText(int sheetIndex, int row, int column, string value) { }
+        public void SetBold(int sheetIndex, int row, int column, bool bold) { }
+        public void InsertRowsAbove(int sheetIndex, int row, int count) { }
+        public void Save() => throw new InvalidOperationException("Сохранять read-only книгу нельзя");
+        public void SaveAs(string filePath) { }
+        public void Close() { }
+        public void Dispose() { }
     }
 
     [Fact]

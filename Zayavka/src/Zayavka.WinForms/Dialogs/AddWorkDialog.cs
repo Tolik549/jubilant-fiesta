@@ -1,4 +1,5 @@
 using System.Globalization;
+using Zayavka.WinForms.Theming;
 
 namespace Zayavka.WinForms.Dialogs;
 
@@ -52,6 +53,8 @@ internal sealed class AddWorkDialog : Form
 
         var okButton = new Button { Text = "Записать", DialogResult = DialogResult.OK, Left = 312, Top = 256, Width = 75 };
         var cancelButton = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel, Left = 393, Top = 256, Width = 75 };
+        UiTheme.StyleButton(okButton, primary: true);
+        UiTheme.StyleButton(cancelButton);
 
         Controls.AddRange(new Control[]
         {

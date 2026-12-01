@@ -71,4 +71,21 @@ public sealed class CsvPassportStoreTests : IDisposable
         Assert.Contains("Начало работ", header);
         Assert.Contains("№ заявки", header);
     }
+
+    [Fact]
+    public void AddWorkEntry_FlexibleDateFormat_KeepsChronology()
+    {
+        var file = Path.Combine(_dir, "паспорт.csv");
+        _store.CreateEmpty(file, new PassportWorkEntry("1.10.2025", "Работа 1"));
+        _store.AddWorkEntry(file, new PassportWorkEntry("15.10.2025", "Работа 15"));
+
+        // «05.10.2025» должна встать между датами без ведущих нулей и «15.10.2025».
+        _store.AddWorkEntry(file, new PassportWorkEntry("05.10.2025", "Работа 5"));
+
+        var entries = _store.ReadWorkEntries(file);
+        Assert.Equal(3, entries.Count);
+        Assert.Equal("1.10.2025", entries[0].Date);
+        Assert.Equal("05.10.2025", entries[1].Date);
+        Assert.Equal("15.10.2025", entries[2].Date);
+    }
 }
