@@ -673,9 +673,24 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
         // 2) Открываем файл. Notify:=false и ReadOnly=readOnly исключают диалог
         //    «файл используется», когда журнал открыт у другого пользователя.
         _ownsWorkbook = existing is null;
-        WithAlertsSuppressed(() =>
-            _workbook = workbooks.Open(
-                fullPath, ReadOnly: readOnly, IgnoreReadOnlyRecommended: true, Notify: false));
+        try
+        {
+            WithAlertsSuppressed(() =>
+                _workbook = workbooks.Open(
+                    fullPath, ReadOnly: readOnly, IgnoreReadOnlyRecommended: true, Notify: false));
+        }
+        catch (Exception openEx)
+        {
+            // Понятное сообщение вместо сырой COMException: файл не открывается,
+            // когда он повреждён или захвачен процессом без доступа на чтение.
+            _logger?.Error($"OpenWorkbook: не удалось открыть файл '{fileName}' в Excel.", openEx);
+            throw new InvalidOperationException(
+                "Не удалось открыть файл журнала в Excel. Возможно, файл повреждён либо " +
+                "занят другим процессом без доступа для чтения. Закройте Excel, проверьте, " +
+                "не остались ли в диспетчере задач процессы EXCEL.EXE, и при необходимости " +
+                "восстановите журнал из резервной копии.",
+                openEx);
+        }
 
         _logger?.Debug($"OpenWorkbook: книга '{fileName}' открыта, ReadOnly={(bool)_workbook!.ReadOnly}.");
 
@@ -891,8 +906,10 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
     {
         EnsureWorkbook();
         dynamic cell = _workbook!.Worksheets[sheetIndex].Cells[row, column];
+        // ToOADate() — гарантированно число-дата (не строка): передача DateTime через
+        // позднее COM-связывание иногда превращается Excel'ем в текст («буквы» вместо даты).
+        cell.Value2 = value.ToOADate();
         cell.NumberFormat = "dd.MM.yyyy";   // формат отображения «дд.мм.гггг»
-        cell.Value2 = value;                 // реальная дата а не текст
     }
 
     public void SetBold(int sheetIndex, int row, int column, bool bold)
