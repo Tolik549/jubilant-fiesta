@@ -495,9 +495,10 @@ internal sealed class EquipmentByWorkshopDialog : Form
     /// <summary>
     /// Массовое заполнение паспортов: для всех единиц из текущего (отфильтрованного)
     /// списка, у которых уже есть паспорт, записывает в паспорт «объём работ» всех
-    /// относящихся к ним заявок журнала (аналог «Записать в паспорт» на вкладке
-    /// «Импорт заявок», но для всего списка сразу). Повторные записи (та же дата
-    /// и объём) пропускаются, остальные ошибки собираются в итоговый отчёт.
+    /// относящихся к ним <b>закрытых</b> заявок журнала (аналог «Записать в паспорт»
+    /// на вкладке «Импорт заявок», но для всего списка сразу). Объём работ открытых
+    /// заявок в паспорта не копируется. Повторные записи (та же дата и объём)
+    /// пропускаются, остальные ошибки собираются в итоговый отчёт.
     /// </summary>
     private void FillPassportsForCurrentList()
     {
@@ -531,21 +532,23 @@ internal sealed class EquipmentByWorkshopDialog : Form
                 continue;
             }
 
-            foreach (var request in RequestsOf(row))
+            // Заносим в паспорта только закрытые заявки: у открытых объём работ
+            // ещё не завершён и в паспорт не копируется.
+            foreach (var request in RequestsOf(row).Where(PassportFilling.IsClosed))
             {
                 if (string.IsNullOrWhiteSpace(request.Volume))
                 {
                     continue;
                 }
 
-                workEntries.Add((passport, request, BuildEntry(request)));
+                workEntries.Add((passport, request, PassportFilling.BuildEntry(request)));
             }
         }
 
         if (workEntries.Count == 0)
         {
             MessageBox.Show(this,
-                "У выбранных паспортов нет заявок с объёмом работ — записывать нечего.",
+                "У выбранных паспортов нет закрытых заявок с объёмом работ — записывать нечего.",
                 "Заполнить паспорта", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
@@ -635,57 +638,6 @@ internal sealed class EquipmentByWorkshopDialog : Form
         _requests.Where(r =>
             string.Equals(r.Workshop.Trim(), row.Workshop, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(EquipmentDescriptor.Build(r), row.Descriptor, StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>
-    /// Формирует запись паспорта по заявке (та же логика, что на вкладке
-    /// «Импорт заявок»): дата — фактического окончания (U/V), иначе окончания (N/O),
-    /// иначе текущая; объём работ; сроки выполнения и номер заявки.
-    /// </summary>
-    private static PassportWorkEntry BuildEntry(RequestRecord request)
-    {
-        var recordDate = FirstNonEmpty(
-            request.ActualDate,
-            request.EndDate,
-            DateTime.Today.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture));
-
-        var endDate = FirstNonEmpty(request.ActualDate, request.EndDate);
-        var endTime = FirstNonEmpty(request.ActualTime, request.EndTime);
-
-        return new PassportWorkEntry
-        {
-            Date = recordDate,
-            WorkName = request.Volume.Trim(),
-            StartDate = Combine(request.StartDate, request.StartTime),
-            EndDate = Combine(endDate, endTime),
-            RequestNumber = request.Number.Trim(),
-        };
-    }
-
-    private static string Combine(string? date, string? time)
-    {
-        var datePart = (date ?? string.Empty).Trim();
-        var timePart = (time ?? string.Empty).Trim();
-
-        if (datePart.Length == 0)
-        {
-            return string.Empty;
-        }
-
-        return timePart.Length == 0 ? datePart : $"{datePart} {timePart}";
-    }
-
-    private static string FirstNonEmpty(params string?[] values)
-    {
-        foreach (var value in values)
-        {
-            if (!string.IsNullOrWhiteSpace(value))
-            {
-                return value.Trim();
-            }
-        }
-
-        return string.Empty;
-    }
 
     /// <summary>
     /// Показывает окно прогресса поверх текущего окна, блокируя владельца на время

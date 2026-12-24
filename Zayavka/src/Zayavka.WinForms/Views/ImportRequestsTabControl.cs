@@ -34,6 +34,7 @@ public sealed class ImportRequestsTabControl : UserControl
 
     private readonly IRequestJournalService _journal;
     private readonly IPassportRepository _passports;
+    private readonly IAppConfig _config;
     private readonly IAppLogger _logger;
 
     /// <summary>
@@ -82,10 +83,12 @@ public sealed class ImportRequestsTabControl : UserControl
     private string? _equipmentFilter;
 
     public ImportRequestsTabControl(
+        IAppConfig config,
         IRequestJournalService journal,
         IPassportRepository passports,
         IAppLogger? logger = null)
     {
+        _config = config ?? throw new ArgumentNullException(nameof(config));
         _journal = journal ?? throw new ArgumentNullException(nameof(journal));
         _passports = passports ?? throw new ArgumentNullException(nameof(passports));
         _logger = logger ?? NullAppLogger.Instance;
@@ -149,6 +152,10 @@ public sealed class ImportRequestsTabControl : UserControl
         toolStrip.Items.Add(new ToolStripButton("Выбрать файл", null, (_, _) => ChooseJournalFile()));
         toolStrip.Items.Add(new ToolStripButton("Импорт", null, (_, _) => Import()));
         toolStrip.Items.Add(new ToolStripButton("Открыть журнал", null, (_, _) => OpenJournal()));
+        toolStrip.Items.Add(new ToolStripButton("Книга-макрос…", null, (_, _) => ChooseMacroWorkbook())
+        {
+            ToolTipText = "Указать книгу «Импорт заявок» (.xlsm) — её макросами программа закрывает и продлевает заявки",
+        });
         toolStrip.Items.Add(new ToolStripSeparator());
         toolStrip.Items.Add(new ToolStripButton("Копировать объём работ", null, (_, _) => CopyVolume()));
         toolStrip.Items.Add(new ToolStripButton("Записать в паспорт", null, (_, _) => WriteToPassport()));
@@ -310,6 +317,50 @@ public sealed class ImportRequestsTabControl : UserControl
         catch (Exception ex)
         {
             _logger.Error("Ошибка сохранения пути к журналу заявок.", ex);
+            Warn(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Указывает книгу-макрос «Импорт заявок» (.xlsm). Когда книга задана,
+    /// закрытие и продление заявок выполняются её VBA-макросами
+    /// (<c>CloseRequestAuto</c>/<c>ExtendRequestAuto</c>) через
+    /// <c>Application.Run</c> — ровно как при ручной работе из Excel; иначе —
+    /// встроенной записью ячеек.
+    /// </summary>
+    private void ChooseMacroWorkbook()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Выберите книгу-макрос «Импорт заявок»",
+            Filter = "Книга с макросами (*.xlsm;*.xls)|*.xlsm;*.xls|Все файлы (*.*)|*.*",
+            CheckFileExists = true,
+        };
+
+        var current = _config.MacroWorkbookPath;
+        if (!string.IsNullOrEmpty(current))
+        {
+            var directory = Path.GetDirectoryName(current);
+            if (!string.IsNullOrEmpty(directory) && Directory.Exists(directory))
+            {
+                dialog.InitialDirectory = directory;
+            }
+        }
+
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        try
+        {
+            _config.SetMacroWorkbookPath(dialog.FileName);
+            _logger.Info("Выбрана книга-макрос «Импорт заявок»: " + dialog.FileName);
+            UpdateStatus($"Книга-макрос: {dialog.FileName}");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Ошибка сохранения пути к книге-макросу.", ex);
             Warn(ex.Message);
         }
     }

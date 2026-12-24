@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Runtime.Versioning;
@@ -47,16 +48,36 @@ public sealed class ComExcelWorkbookFactory : IExcelWorkbookFactory
 /// (CreateNew) запускается собственный фоновый Excel.
 /// </remarks>
 [SupportedOSPlatform("windows")]
-public sealed class ComExcelWorkbook : IExcelWorkbook
+public sealed class ComExcelWorkbook : IExcelWorkbook, IExcelMacroRunner
 {
     // XlInsertShiftDirection.xlShiftDown.
     private const int XlShiftDown = -4121;
+
+    // XlCorruptLoad.xlRepairFile: при открытии Excel молча восстанавливает файл,
+    // который считает «требующим восстановления», вместо ошибки 0x800A03EC.
+    private const int XlCorruptLoadXlRepairFile = 1;
+
+    // Сколько раз пытаемся сохранить журнал через Excel (0x800A03EC бывает при
+    // кратковременной блокировке файла антивирусом/OneDrive/завершающимся Excel).
+    private const int SaveMaxAttempts = 3;
+
+    // Пауза между попытками сохранить журнал (мс).
+    private const int SaveRetryDelayMs = 1000;
+
+    // XlFileFormat.xlOpenXMLWorkbook — формат .xlsx.
+    private const int XlFileFormatOpenXmlWorkbook = 51;
+
+    // MsoAutomationSecurity.msoAutomationSecurityLow — включаем макросы при открытии
+    // журнала собственным Excel: иначе VBA-макросы, которые программа вызывает через
+    // Application.Run (закрытие/продление заявки через макрос журнала), недоступны.
+    private const int MsoAutomationSecurityLow = 1;
 
     private dynamic? _excel;
     private dynamic? _workbook;
     private bool _ownsApplication;
     private bool _ownsWorkbook;
     private bool _closed;
+    private string? _filePath;
     private readonly IAppLogger? _logger;
 
     // Получение уже запущенного экземпляра Excel (журнал обычно открыт у
@@ -86,6 +107,14 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
         [MarshalAs(UnmanagedType.BStr)] string strPathname,
         [MarshalAs(UnmanagedType.BStr)] string strProgId,
         out IntPtr ppObject);
+
+    /// <summary>
+    /// Позволяет получить PID процесса по HWND главного окна — так мы находим
+    /// PID собственного фонового Excel и можем принудительно завершить его,
+    /// если после Quit процесс «завис» и держит файл журнала.
+    /// </summary>
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
     /// <summary>CLSID приложения Microsoft Excel (Excel.Application).</summary>
     private const string ExcelClsid = "{00024500-0000-0000-C000-000000000046}";
@@ -263,9 +292,46 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
             return;
         }
 
-        // Файл свободен — открываем для записи в собственном экземпляре.
-        OpenFreshWritable(fullPath);
+        // Файл свободен — открываем для записи в собственном экземпляре. Сразу после
+        // предыдущей записи Excel/антивирус может ещё не отпустить файл, а сам файл
+        // Excel иногда считает «требующим восстановления» — Workbooks.Open кратковременно
+        // падает с 0x800A03EC. Поэтому — несколько попыток с паузой.
+        for (var attempt = 1; attempt <= FreshOpenMaxAttempts; attempt++)
+        {
+            try
+            {
+                OpenFreshWritable(fullPath);
+                return;
+            }
+            catch (COMException openEx) when (_workbook is null)
+            {
+                _logger?.Warn(
+                    $"Открыть файл журнала в собственном Excel не удалось " +
+                    $"(попытка {attempt}/{FreshOpenMaxAttempts}): {openEx.Message}");
+
+                // Завершаем «свой» фоновый Excel, чтобы он не держал файл.
+                ReleaseOwnedExcel();
+
+                if (attempt < FreshOpenMaxAttempts)
+                {
+                    System.Threading.Thread.Sleep(FreshOpenRetryDelayMs);
+                }
+            }
+        }
+
+        // Файл был «свободен», но Excel так и не смог открыть его для записи —
+        // не сдаёмся: пробуем переиспользовать уже открытую книгу (вариант B
+        // oleaut32!GetObject, затем A — поиск в ROT по моникеру книги). Если и она
+        // недоступна — AdoptWritableWorkbook бросает понятную ошибку «журнал занят».
+        _logger?.Warn("Пробуем переиспользовать уже открытую книгу журнала (вариант B/A)...");
+        AdoptWritableWorkbook(fullPath);
     }
+
+    /// <summary>Сколько раз пытаемся открыть файл в собственном Excel перед «переиспользованием» книги.</summary>
+    private const int FreshOpenMaxAttempts = 3;
+
+    /// <summary>Пауза между попытками открыть файл в собственном Excel (мс).</summary>
+    private const int FreshOpenRetryDelayMs = 500;
 
     /// <summary>
     /// Файл журнала свободен: открывает его для записи в собственном фоновом Excel
@@ -283,11 +349,37 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
         _logger?.Debug("Файл журнала свободен — запущен собственный скрытый экземпляр Excel для записи.");
 
         // Notify:=false исключает диалог «файл используется», если файл вдруг занят.
-        WithAlertsSuppressed(() =>
-            _workbook = _excel!.Workbooks.Open(
-                fullPath, ReadOnly: false, IgnoreReadOnlyRecommended: true, Notify: false));
+        // CorruptLoad:=1 (xlRepairFile) — если Excel считает файл «требующим
+        // восстановления», он открывает его с автоматическим восстановлением ВМЕСТО
+        // ошибки 0x800A03EC («Невозможно получить свойство Open класса Workbooks»);
+        // для здорового файла параметр ничего не меняет.
+        try
+        {
+            // Макросы журнала (.xlsm) должны быть включены, чтобы после открытия их
+            // можно было вызвать через Application.Run. Выставляем низкий уровень
+            // безопасности автоматизации на время открытия и восстанавливаем после.
+            var previousAutomationSecurity = _excel!.AutomationSecurity;
+            _excel!.AutomationSecurity = MsoAutomationSecurityLow;
+            try
+            {
+                WithAlertsSuppressed(() =>
+                    _workbook = _excel!.Workbooks.Open(
+                        fullPath, ReadOnly: false, IgnoreReadOnlyRecommended: true,
+                        Notify: false, CorruptLoad: XlCorruptLoadXlRepairFile));
+            }
+            finally
+            {
+                _excel!.AutomationSecurity = previousAutomationSecurity;
+            }
+        }
+        catch (Exception openEx)
+        {
+            _logger?.Error($"OpenFreshWritable: не удалось открыть файл '{Path.GetFileName(fullPath)}' в собственном Excel (Workbooks.Open).", openEx);
+            throw;
+        }
 
         _ownsWorkbook = true;
+        _filePath = fullPath;
 
         if (_workbook is null)
         {
@@ -300,6 +392,88 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
             throw new JournalBusyException(
                 "Не удалось открыть журнал для записи — файл занят. Закройте журнал у других " +
                 "пользователей или подождите и повторите операцию.");
+        }
+    }
+
+    /// <summary>
+    /// Завершает собственный фоновый Excel (если он был запущен для попытки записи)
+    /// и освобождает его RCW, не меняя статус <see cref="_closed"/> — чтобы сразу
+    /// можно было продолжить работу (например, переиспользовать уже открытую книгу
+    /// журнала после неудачной попытки открыть файл). «Чужой» Excel/книгу
+    /// пользователя не трогает.
+    /// </summary>
+    private void ReleaseOwnedExcel()
+    {
+        var ownedPid = GetOwnedExcelProcessId();
+
+        if (_workbook is not null)
+        {
+            if (_ownsWorkbook)
+            {
+                try
+                {
+                    WithAlertsSuppressed(() => _workbook.Close(false));
+                }
+                catch
+                {
+                    // Книга уже закрыта/сбой при закрытии — продолжаем освобождение.
+                }
+            }
+
+            try
+            {
+                Marshal.FinalReleaseComObject((object)_workbook);
+            }
+            catch
+            {
+                // RCW уже освобождён.
+            }
+
+            _workbook = null;
+        }
+
+        if (_excel is not null)
+        {
+            if (_ownsApplication)
+            {
+                try
+                {
+                    // DisplayAlerts=false, чтобы Quit не «завис» на невидимом диалоге.
+                    WithAlertsSuppressed(() =>
+                    {
+                        _excel.Quit();
+                        _logger?.Info("OpenWritable: завершение собственного фонового Excel после неудачной попытки открыть файл (Quit).");
+                    });
+                }
+                catch
+                {
+                    // Excel уже завершён.
+                }
+            }
+
+            try
+            {
+                Marshal.FinalReleaseComObject((object)_excel);
+            }
+            catch
+            {
+                // RCW уже освобождён.
+            }
+
+            _excel = null;
+        }
+
+        _ownsWorkbook = false;
+        _ownsApplication = false;
+
+        // Даём фоновому Excel возможность по-настоящему закрыться и освободить файл.
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+
+        // Если наш Excel «завис» — принудительно завершаем его процесс.
+        if (ownedPid is not null)
+        {
+            EnsureProcessExited(ownedPid.Value);
         }
     }
 
@@ -332,13 +506,18 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
             if (candidate is null)
             {
                 // Журнал занят, но ни GetObject, ни ROT локально не нашли открытую книгу —
-                // обычно файл открыт другим пользователем/компьютером (сетевой журнал). Второй
-                // экземпляр Excel по-прежнему не поможет (ReadOnly), поэтому — понятная
-                // ошибка; UI повторит операцию автоматически.
+                // обычно файл открыт другим пользователем/компьютером (сетевой журнал),
+                // либо «свободный» файл не удалось открыть даже собственному Excel
+                // (например, «повисший» EXCEL.EXE держит его так, что блокировку не видно,
+                // либо файл повреждён). Второй экземпляр Excel по-прежнему не поможет
+                // (всегда ReadOnly), поэтому — понятная ошибка; UI повторит операцию
+                // автоматически.
                 throw new JournalBusyException(
-                    "Не удалось подключиться к открытому журналу для записи — файл занят " +
-                    "другим процессом (вероятно, открыт в Excel на другом компьютере). " +
-                    "Закройте журнал у других пользователей или подождите и повторите операцию.");
+                    "Не удалось открыть журнал для записи — файл занят другим процессом " +
+                    "(вероятно, открыт в Excel на другом компьютере) либо повреждён. " +
+                    "Закройте все окна Excel, проверьте, что в диспетчере задач нет " +
+                    "процессов EXCEL.EXE, и повторите операцию. При необходимости " +
+                    "скопируйте журнал под другим именем и откройте его копию.");
             }
 
             dynamic workbook = candidate;
@@ -665,6 +844,7 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
         {
             _workbook = existing;
             _ownsWorkbook = false;
+            _filePath = fullPath;
             _logger?.Info($"OpenWorkbook: книга '{fileName}' уже открыта в Excel (readOnly={readOnly}) — переиспользуем.");
 
             return;
@@ -672,12 +852,15 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
 
         // 2) Открываем файл. Notify:=false и ReadOnly=readOnly исключают диалог
         //    «файл используется», когда журнал открыт у другого пользователя.
+        //    CorruptLoad:=1 — если Excel считает файл «требующим восстановления»,
+        //    открываем с молчаливым восстановлением вместо 0x800A03EC.
         _ownsWorkbook = existing is null;
         try
         {
             WithAlertsSuppressed(() =>
                 _workbook = workbooks.Open(
-                    fullPath, ReadOnly: readOnly, IgnoreReadOnlyRecommended: true, Notify: false));
+                    fullPath, ReadOnly: readOnly, IgnoreReadOnlyRecommended: true,
+                    Notify: false, CorruptLoad: XlCorruptLoadXlRepairFile));
         }
         catch (Exception openEx)
         {
@@ -698,6 +881,8 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
         {
             throw new InvalidOperationException("Не удалось открыть файл журнала в Excel.");
         }
+
+        _filePath = fullPath;
 
         // Для чтения подойдёт и read-only копия — возвращаем её.
         if (readOnly || !(bool)_workbook!.ReadOnly)
@@ -906,10 +1091,30 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
     {
         EnsureWorkbook();
         dynamic cell = _workbook!.Worksheets[sheetIndex].Cells[row, column];
-        // ToOADate() — гарантированно число-дата (не строка): передача DateTime через
-        // позднее COM-связывание иногда превращается Excel'ем в текст («буквы» вместо даты).
-        cell.Value2 = value.ToOADate();
-        cell.NumberFormat = "dd.MM.yyyy";   // формат отображения «дд.мм.гггг»
+
+        var serial = value.ToOADate();
+
+        // Важен порядок: сначала формат ячейки-даты, затем значение. Если ячейка
+        // унаследовала текстовый формат «@» или «Общий» (например, от старых/ошибочных
+        // записей), Excel при записи числа через Value2 сохранит его как ТЕКСТ — в
+        // журнале останутся «непонятные цифры» (серийный номер даты) и формат «Общий».
+        // Формат до значения снимает эту ловушку, а ToOADate() даёт число-дату.
+        cell.NumberFormat = "dd.MM.yyyy";   // формат «Дата» (не «Общий», не текст)
+        cell.Value2 = serial;
+        cell.NumberFormat = "dd.MM.yyyy";   // повторно — на случай унаследованного «@»
+
+        // Контроль: если значение всё же осталось текстом (ячейка показывается как
+        // «Общий»/цифры) — принудительно пересоздаём ячейку как число-дату.
+        var written = cell.Value2;
+        if (written is not double && written is not float && written is not int)
+        {
+            _logger?.Warn(
+                $"WriteDate: ячейка {ToCellAddress(row, column)} сохранилась текстом — " +
+                "перезаписываю число-дату с форматом «Дата» заново.");
+            cell.NumberFormat = "General";
+            cell.Value2 = serial;
+            cell.NumberFormat = "dd.MM.yyyy";
+        }
     }
 
     public void SetBold(int sheetIndex, int row, int column, bool bold)
@@ -951,11 +1156,58 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
         // Журнал многопользовательский: при сохранении Excel может спросить,
         // чьи данные сохранить при одновременном заполнении. Соглашаемся
         // автоматически — просто сохраняем текущую книгу, ничего не заменяя.
-        _logger?.Debug("Save: сохранение журнала через Excel...");
+        // Несколько попыток: 0x800A03EC («Невозможно получить свойство Save класса
+        // Workbook») бывает при кратковременной блокировке файла антивирусом,
+        // OneDrive или ещё не завершившимся предыдущим Excel.
+        for (var attempt = 1; attempt <= SaveMaxAttempts; attempt++)
+        {
+            try
+            {
+                _logger?.Debug($"Save: сохранение журнала через Excel (попытка {attempt}/{SaveMaxAttempts})...");
+                WithAlertsSuppressed(() => _workbook!.Save());
+                _logger?.Debug("Save: журнал сохранён через Excel.");
+                return;
+            }
+            catch (COMException ex)
+            {
+                _logger?.Warn($"Save: не удалось сохранить журнал (попытка {attempt}/{SaveMaxAttempts}): {ex.Message}");
 
-        WithAlertsSuppressed(() => _workbook!.Save());
-        _logger?.Debug("Save: журнал сохранён через Excel.");
+                if (attempt == SaveMaxAttempts)
+                {
+                    // Последний шанс — пересохранить по полному пути (SaveAs):
+                    // «восстановленная» Excel'ем книга иногда не пишется обычным Save().
+                    var savePath = _filePath ?? (string)_workbook!.FullName;
+                    if (!string.IsNullOrEmpty(savePath))
+                    {
+                        try
+                        {
+                            WithAlertsSuppressed(() =>
+                                _workbook!.SaveAs(savePath, XlFileFormatOpenXmlWorkbook));
+                            _logger?.Debug("Save: журнал сохранён через Excel (SaveAs).");
+                            return;
+                        }
+                        catch (Exception saveAsEx)
+                        {
+                            _logger?.Error("Save: не удалось сохранить журнал и через SaveAs.", saveAsEx);
+                            throw new JournalBusyException(
+                                "Не удалось сохранить журнал через Excel — файл занят другим процессом или повреждён. " +
+                                "Закройте все окна Excel, проверьте, что в диспетчере задач нет процессов EXCEL.EXE, " +
+                                "откройте журнал в Excel (при запросе нажмите «Восстановить») и сохраните его один раз, " +
+                                "после чего повторите операцию.",
+                                saveAsEx);
+                        }
+                    }
 
+                    throw new JournalBusyException(
+                        "Не удалось сохранить журнал через Excel — файл занят другим процессом или повреждён. " +
+                        "Закройте все окна Excel, проверьте, что в диспетчере задач нет процессов EXCEL.EXE, " +
+                        "и повторите операцию.",
+                        ex);
+                }
+
+                System.Threading.Thread.Sleep(SaveRetryDelayMs);
+            }
+        }
     }
 
     public void SaveAs(string filePath)
@@ -970,6 +1222,72 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
         }
 
         WithAlertsSuppressed(() => _workbook!.SaveAs(fullPath));
+        _filePath = fullPath;
+    }
+
+    /// <summary>
+    /// Запускает VBA-макрос из открытой книги через <c>Application.Run</c>
+    /// (позднее связывание, как это делает пользователь в Excel). Книга при этом
+    /// правится самим макросом и (обычно) сохраняется им же — в точности как при
+    /// ручной работе из файла журнала. Возвращает результат макроса или <c>null</c>.
+    /// </summary>
+    /// <remarks>
+    /// Макрос выполняется в том же экземпляре Excel, где открыта книга:
+    /// <list type="bullet">
+    /// <item>если журнал уже открыт у пользователя — книга переиспользуется
+    /// (<see cref="AdoptWritableWorkbook"/>) и макрос работает прямо в ней, как
+    /// VBA-кнопка;</item>
+    /// <item>если файл свободен — макрос выполняется в собственном фоновом Excel
+    /// (макросы включены через AutomationSecurity при открытии).</item>
+    /// </list>
+    /// </remarks>
+    public object? RunMacro(string macroName, params object?[] parameters)
+    {
+        EnsureWorkbook();
+        if (string.IsNullOrWhiteSpace(macroName))
+        {
+            throw new ArgumentException("Имя макроса не задано.", nameof(macroName));
+        }
+
+        var excel = _excel ?? throw new InvalidOperationException("Excel не запущен.");
+        var args = parameters ?? Array.Empty<object?>();
+
+        _logger?.Debug($"RunMacro: вызов макроса '{macroName}' (параметров: {args.Length}).");
+
+        // Application.Run(Macro, Arg1, ...) через позднее связывание требует передавать
+        // параметры отдельными аргументами (массив не «раскрывается»). До 5 параметров.
+        object? result = args.Length switch
+        {
+            0 => excel.Run(macroName),
+            1 => excel.Run(macroName, args[0]),
+            2 => excel.Run(macroName, args[0], args[1]),
+            3 => excel.Run(macroName, args[0], args[1], args[2]),
+            4 => excel.Run(macroName, args[0], args[1], args[2], args[3]),
+            5 => excel.Run(macroName, args[0], args[1], args[2], args[3], args[4]),
+            _ => throw new ArgumentException(
+                $"Слишком много параметров макроса ({args.Length}). Поддерживается до 5.", nameof(parameters)),
+        };
+
+        _logger?.Info($"RunMacro: макрос '{macroName}' выполнен (результат: {FormatMacroResult(result)}).");
+        return result;
+    }
+
+    /// <summary>Краткое текстовое представление результата макроса для лога.</summary>
+    private static string FormatMacroResult(object? result)
+    {
+        if (result is null || result is System.Reflection.Missing || result is DBNull)
+        {
+            return "<пусто>";
+        }
+
+        try
+        {
+            return Convert.ToString(result, System.Globalization.CultureInfo.InvariantCulture) ?? "<пусто>";
+        }
+        catch
+        {
+            return result.GetType().Name;
+        }
     }
 
     /// <summary>
@@ -1008,17 +1326,22 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
 
         _closed = true;
 
+        // PID собственного фонового Excel — нужен, чтобы принудительно завершить
+        // его, если после Quit он «завис» (например, на невидимом диалоге после
+        // неудачного Save) и навсегда блокирует файл журнала.
+        var ownedPid = GetOwnedExcelProcessId();
+
         if (_workbook is not null)
         {
             if (_ownsWorkbook)
             {
                 try
                 {
-                    _workbook.Close(false);
+                    WithAlertsSuppressed(() => _workbook.Close(false));
                 }
                 catch
                 {
-                    // Уже сохранено через Save/SaveAs.
+                    // Уже сохранено через Save/SaveAs; диалоги подавлены.
                 }
             }
 
@@ -1040,9 +1363,13 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
             {
                 try
                 {
-                    _excel.Quit();
-                    _logger?.Info("Close: завершение принадлежащего программе фонового Excel (Quit).");
-
+                    // DisplayAlerts=false, чтобы Quit не «завис» на невидимом
+                    // диалоге (например, когда Excel ждёт, сохранять ли изменения).
+                    WithAlertsSuppressed(() =>
+                    {
+                        _excel.Quit();
+                        _logger?.Info("Close: завершение принадлежащего программе фонового Excel (Quit).");
+                    });
                 }
                 catch
                 {
@@ -1066,6 +1393,78 @@ public sealed class ComExcelWorkbook : IExcelWorkbook
         // если мы его запускали.
         GC.Collect();
         GC.WaitForPendingFinalizers();
+
+        // Если собственный Excel так и не завершился — завершаем его процесс,
+        // иначе он навсегда заблокирует файл журнала («журнал не сохраняется»,
+        // «файл используется другим процессом»).
+        if (ownedPid is not null)
+        {
+            EnsureProcessExited(ownedPid.Value);
+        }
+    }
+
+    /// <summary>
+    /// PID процесса Excel, запущенного самой программой (по HWND главного окна),
+    /// либо <c>null</c>, если Excel не наш или окно недоступно. Только для
+    /// «своего» экземпляра (<c>_ownsApplication == true</c>): чужой Excel
+    /// пользователя не трогаем.
+    /// </summary>
+    private uint? GetOwnedExcelProcessId()
+    {
+        if (_excel is null || !_ownsApplication)
+        {
+            return null;
+        }
+
+        try
+        {
+            var hwnd = new IntPtr(Convert.ToInt64(_excel.Hwnd, System.Globalization.CultureInfo.InvariantCulture));
+            if (hwnd == IntPtr.Zero || GetWindowThreadProcessId(hwnd, out var pid) == 0 || pid == 0)
+            {
+                return null;
+            }
+
+            return pid;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Ожидает завершения процесса (обычно собственного фонового Excel после Quit)
+    /// и при необходимости принудительно завершает его. Так файл журнала остаётся
+    /// свободным, даже если Excel «завис» на невидимом диалоге.
+    /// </summary>
+    private static void EnsureProcessExited(uint processId)
+    {
+        if (processId == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            using var process = Process.GetProcessById((int)processId);
+
+            process.WaitForExit(3000);
+            if (process.HasExited)
+            {
+                return;
+            }
+
+            process.Kill(entireProcessTree: true);
+            process.WaitForExit(1500);
+        }
+        catch (ArgumentException)
+        {
+            // Процесс уже завершён.
+        }
+        catch (Exception)
+        {
+            // Нет прав на завершение / процесс недоступен — оставляем как есть.
+        }
     }
 
     public void Dispose() => Close();

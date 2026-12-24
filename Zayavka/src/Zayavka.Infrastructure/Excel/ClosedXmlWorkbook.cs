@@ -127,8 +127,12 @@ public sealed class ClosedXmlWorkbook : IExcelWorkbook
     public void WriteDate(int sheetIndex, int row, int column, DateTime value)
     {
         var cell = _workbook.Worksheet(sheetIndex).Cell(row, column);
-        cell.Value = value;                            // ClosedXML сделает тип ячейки DateTime
+        // Порядок — как в COM-реализации: формат даты ставим ДО значения, чтобы
+        // ячейка с унаследованным текстовым форматом «@» не сохранила число как текст.
+        // После значения формат повторяем — ячейка гарантированно остаётся «Дата».
         cell.Style.NumberFormat.Format = "dd.MM.yyyy"; // формат отображения «дд.мм.гггг»
+        cell.Value = value;                            // ClosedXML сделает тип ячейки DateTime
+        cell.Style.NumberFormat.Format = "dd.MM.yyyy";
     }
 
     public void SetBold(int sheetIndex, int row, int column, bool bold) =>

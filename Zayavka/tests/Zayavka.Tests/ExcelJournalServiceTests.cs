@@ -141,6 +141,65 @@ public sealed class ExcelJournalServiceTests : IDisposable
         return path;
     }
 
+    /// <summary>
+    /// Создаёт журнал, где «Дата ввода в резерв» (Y) — «голое» число, серийный
+    /// номер OADate без формата даты (как сохраняли старые/ошибочные версии).
+    /// </summary>
+    private string CreateJournalWithNumericReserve(double reserveDate, string reserveTime)
+    {
+        var path = Path.Combine(_root, "Журнал.xlsx");
+
+        using var workbook = new XLWorkbook();
+        var sheet = workbook.AddWorksheet("Заявки");
+        sheet.Cell(1, 1).Value = "Номер заявки";
+        sheet.Cell(1, 23).Value = "Разрешение";
+        sheet.Cell(1, 24).Value = "Комментарий";
+        sheet.Cell(1, 25).Value = "Дата ввода в резерв";
+        sheet.Cell(1, 26).Value = "Время ввода в резерв";
+
+        sheet.Cell(2, 1).Value = "70";
+        sheet.Cell(2, 2).Value = "01.01.2025";
+        sheet.Cell(2, 4).Value = "КТЦ";
+        sheet.Cell(2, 5).Value = "1";
+        sheet.Cell(2, 6).Value = "КЭН";
+        sheet.Cell(2, 7).Value = "3";
+        sheet.Cell(2, 11).Value = "ТО насоса";
+        sheet.Cell(2, 14).Value = "15.01.2025";
+        sheet.Cell(2, 25).Value = reserveDate;   // число-дата без формата даты
+        sheet.Cell(2, 26).Value = reserveTime;
+
+        workbook.SaveAs(path);
+        return path;
+    }
+
+    /// <summary>
+    /// Создаёт журнал, где «Дата окончания» (N) — «голое» число, серийный номер
+    /// OADate без формата даты (как сохраняли старые/ошибочные версии).
+    /// </summary>
+    private string CreateJournalWithNumericEndDate(double endDate)
+    {
+        var path = Path.Combine(_root, "Журнал.xlsx");
+
+        using var workbook = new XLWorkbook();
+        var sheet = workbook.AddWorksheet("Заявки");
+        sheet.Cell(1, 1).Value = "Номер заявки";
+        sheet.Cell(1, 14).Value = "Дата окончания";
+        sheet.Cell(1, 23).Value = "Разрешение";
+        sheet.Cell(1, 24).Value = "Комментарий";
+
+        sheet.Cell(2, 1).Value = "70";
+        sheet.Cell(2, 2).Value = "01.01.2025";
+        sheet.Cell(2, 4).Value = "КТЦ";
+        sheet.Cell(2, 5).Value = "1";
+        sheet.Cell(2, 6).Value = "КЭН";
+        sheet.Cell(2, 7).Value = "3";
+        sheet.Cell(2, 11).Value = "ТО насоса";
+        sheet.Cell(2, 14).Value = endDate;       // число-дата без формата даты
+
+        workbook.SaveAs(path);
+        return path;
+    }
+
     [Fact]
     public void ImportOpenRequests_ReturnsOnlyOpenRows()
     {
@@ -220,6 +279,107 @@ public sealed class ExcelJournalServiceTests : IDisposable
 
         // После закрытия заявка больше не считается открытой.
         Assert.Empty(service.ImportOpenRequests());
+    }
+
+    [Fact]
+    public void CloseRequest_WithMacroConfiguredButNoMacroSupport_FallsBackToBuiltInLogic()
+    {
+        // В конфиге задан макрос закрытия, но тестовая книга (ClosedXML) не умеет
+        // запускать VBA-макросы — операция выполняется встроенной логикой записи
+        // ячеек, а не завершается ошибкой.
+        var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
+        _config.SetJournalPath(path);
+        _config.SetJournalMacros("ЗакрытьЗаявку", null, true);
+
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        service.CloseRequest(request, "06.11.2025", "14:30");
+
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        Assert.Equal("Разрешено", sheet.Cell(2, 23).GetString());
+        Assert.Equal(new DateTime(2025, 11, 6), sheet.Cell(2, 21).GetDateTime().Date);
+        Assert.Equal("14:30", sheet.Cell(2, 22).GetString());
+    }
+
+    [Fact]
+    public void CloseRequest_WithMacroWorkbookConfiguredButNoMacroSupport_FallsBackToBuiltInLogic()
+    {
+        // Книга-макрос «Импорт заявок» задана и существует, но тестовая книга
+        // (ClosedXML) не умеет запускать VBA-макросы — операция выполняется
+        // встроенной логикой записи ячеек.
+        var macroWorkbookPath = Path.Combine(_root, "Импорт заявок.xlsm");
+        using (var macroBook = new XLWorkbook())
+        {
+            macroBook.AddWorksheet("Панель управления");
+            macroBook.SaveAs(macroWorkbookPath);
+        }
+
+        var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
+        _config.SetJournalPath(path);
+        _config.SetMacroWorkbookPath(macroWorkbookPath);
+
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        service.CloseRequest(request, "06.11.2025", "14:30");
+
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        Assert.Equal("Разрешено", sheet.Cell(2, 23).GetString());
+        Assert.Equal(new DateTime(2025, 11, 6), sheet.Cell(2, 21).GetDateTime().Date);
+        Assert.Equal("14:30", sheet.Cell(2, 22).GetString());
+    }
+
+    [Fact]
+    public void ExtendRequest_WithMacroConfiguredButNoMacroSupport_FallsBackToBuiltInLogic()
+    {
+        // Как и для закрытия: макрос задан, но книга не умеет запускать макросы —
+        // продление выполняется встроенной логикой.
+        var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
+        _config.SetJournalPath(path);
+        _config.SetJournalMacros(null, "ПродлитьЗаявку", true);
+
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        var newNumber = service.ExtendRequest(request, "20.02.25");
+
+        Assert.Equal("71", newNumber);
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        Assert.Equal("71", sheet.Cell(3, 1).GetString());
+        Assert.Equal("Заявка продлена. См. заявку №71", sheet.Cell(2, 24).GetString());
+    }
+
+    [Fact]
+    public void ExtendRequest_WithMacroWorkbookConfiguredButNoMacroSupport_FallsBackToBuiltInLogic()
+    {
+        // Книга-макрос «Импорт заявок» задана и существует, но тестовая книга
+        // (ClosedXML) не умеет запускать VBA-макросы — продление выполняется
+        // встроенной логикой записи ячеек.
+        var macroWorkbookPath = Path.Combine(_root, "Импорт заявок.xlsm");
+        using (var macroBook = new XLWorkbook())
+        {
+            macroBook.AddWorksheet("Панель управления");
+            macroBook.SaveAs(macroWorkbookPath);
+        }
+
+        var path = CreateJournal((70, "КТЦ", "ТО насоса", "", ""));
+        _config.SetJournalPath(path);
+        _config.SetMacroWorkbookPath(macroWorkbookPath);
+
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        var newNumber = service.ExtendRequest(request, "20.02.25");
+
+        Assert.Equal("71", newNumber);
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        Assert.Equal("71", sheet.Cell(3, 1).GetString());
+        Assert.Equal("Заявка продлена. См. заявку №71", sheet.Cell(2, 24).GetString());
     }
 
     [Fact]
@@ -378,6 +538,93 @@ public sealed class ExcelJournalServiceTests : IDisposable
         Assert.Contains("dd.MM.yyyy", sheet.Cell(3, 2).Style.NumberFormat.Format);
         Assert.Contains("dd.MM.yyyy", sheet.Cell(3, 12).Style.NumberFormat.Format);
         Assert.Contains("dd.MM.yyyy", sheet.Cell(3, 14).Style.NumberFormat.Format);
+    }
+
+    [Fact]
+    public void CloseRequest_ConvertsNumericReserveSerialToRealDate()
+    {
+        // Дата ввода в резерв сохранена в журнале «голым» числом — серийным номером
+        // OADate без формата даты (как делали старые/ошибочные версии). При закрытии
+        // в колонку фактического окончания должна попасть настоящая дата с форматом,
+        // а не «непонятные цифры».
+        var reserveSerial = new DateTime(2025, 11, 5).ToOADate();
+        var path = CreateJournalWithNumericReserve(reserveSerial, "13:45");
+        _config.SetJournalPath(path);
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        service.CloseRequest(request, "06.11.2025", "14:30");
+
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        var actualDateCell = sheet.Cell(2, 21); // U — дата фактического окончания
+        Assert.Equal(XLDataType.DateTime, actualDateCell.DataType);
+        Assert.Equal(new DateTime(2025, 11, 5), actualDateCell.GetDateTime().Date);
+        Assert.Contains("dd.MM.yyyy", actualDateCell.Style.NumberFormat.Format);
+    }
+
+    [Fact]
+    public void ExtendRequest_CopiesNumericEndSerialAsRealStartDate()
+    {
+        // Дата окончания исходной заявки — «голое» число (серийный OADate). При
+        // продлении она переносится в «Дату начала» новой заявки настоящей датой.
+        var endSerial = new DateTime(2025, 11, 5).ToOADate();
+        var path = CreateJournalWithNumericEndDate(endSerial);
+        _config.SetJournalPath(path);
+        var service = CreateService();
+        var request = service.ImportOpenRequests().Single();
+
+        service.ExtendRequest(request, "20.02.2025");
+
+        using var workbook = new XLWorkbook(path);
+        var sheet = workbook.Worksheets.First();
+        var startDateCell = sheet.Cell(3, 12); // L — дата начала продления
+        Assert.Equal(XLDataType.DateTime, startDateCell.DataType);
+        Assert.Equal(new DateTime(2025, 11, 5), startDateCell.GetDateTime().Date);
+        Assert.Contains("dd.MM.yyyy", startDateCell.Style.NumberFormat.Format);
+    }
+
+    [Fact]
+    public void ImportAllRequests_PresentsNumericDateSerialsAsDates()
+    {
+        // «Голое» число-дата в колонке даты отображается как настоящая дата,
+        // а не как серийный номер.
+        var endSerial = new DateTime(2025, 11, 5).ToOADate();
+        var path = CreateJournalWithNumericEndDate(endSerial);
+        _config.SetJournalPath(path);
+        var service = CreateService();
+
+        var request = Assert.Single(service.ImportAllRequests());
+        Assert.Equal("05.11.2025", request.EndDate);
+    }
+
+    [Fact]
+    public void WriteDate_ReplacesLegacyTextSerialWithRealDateCell()
+    {
+        // Старые версии оставляли в ячейках «непонятные цифры» — ТЕКСТ, например
+        // «45992», с форматом «@»/«Общий». При записи даты программа должна заменить
+        // такой текст НАСТОЯЩЕЙ датой (тип DateTime) с форматом «Дата» (dd.MM.yyyy),
+        // а не сохранить «Числовой/Общий» формат.
+        var path = Path.Combine(_root, "DateOverwrite.xlsx");
+        using (var workbook = new XLWorkbook())
+        {
+            var sheet = workbook.AddWorksheet("Заявки");
+            sheet.Cell(1, 1).Value = "45992";
+            sheet.Cell(1, 1).Style.NumberFormat.Format = "@";
+            workbook.SaveAs(path);
+        }
+
+        using (var wb = new ClosedXmlWorkbook(new XLWorkbook(path), path))
+        {
+            wb.WriteDate(1, 1, 1, new DateTime(2025, 11, 5));
+            wb.Save();
+        }
+
+        using var check = new XLWorkbook(path);
+        var cell = check.Worksheet(1).Cell(1, 1);
+        Assert.Equal(XLDataType.DateTime, cell.DataType);
+        Assert.Equal(new DateTime(2025, 11, 5), cell.GetDateTime().Date);
+        Assert.Contains("dd.MM.yyyy", cell.Style.NumberFormat.Format);
     }
 
     [Fact]

@@ -271,6 +271,21 @@ public sealed class ExcelJournalService : IRequestJournalService
         _logger.Info($"Закрытие заявки №{request.Number} (строка {request.SourceRow}). Файл: {JournalPath}");
         EnsureJournalExists();
 
+        var row = request.SourceRow;
+
+        // Книга-макрос «Импорт заявок» (MacroWorkbookPath): закрытие выполняет её
+        // VBA-макрос через Application.Run. Программа открывает книгу-макрос и
+        // передаёт макросу путь к журналу, строку заявки и дату/время фактического
+        // окончания; макрос сам открывает журнал (переиспользуя уже открытую книгу),
+        // правит нужные ячейки и сохраняет его — ровно как при ручной работе из Excel.
+        // Если книга-макрос не задана/недоступна — используется встроенная запись.
+        if (TryRunMacroWorkbookMacro(CloseMacroName(), out _,
+                JournalPath, row, actualDate ?? string.Empty, actualTime ?? string.Empty))
+        {
+            _logger.Info($"Заявка №{request.Number} закрыта через макрос книги «Импорт заявок»: строка {row}.");
+            return;
+        }
+
         using var wb = _workbookFactory.Open(JournalPath);
         var sheet = GetJournalSheet(wb);
         if (sheet < 0)
@@ -279,8 +294,6 @@ public sealed class ExcelJournalService : IRequestJournalService
         }
 
         EnsureWritable(wb);
-
-        var row = request.SourceRow;
 
         var reserveDate = wb.ReadText(sheet, row, ColReserveDate + 1);
         var reserveTime = wb.ReadTime(sheet, row, ColReserveTime + 1);
@@ -302,6 +315,22 @@ public sealed class ExcelJournalService : IRequestJournalService
                 ? ExcelCellReader.NormalizeTime(actualTime)
                 : _now().ToString("HH:mm", CultureInfo.InvariantCulture);
 
+        // Если в конфиге задан макрос закрытия — выполняем операцию через готовый
+        // VBA-макрос журнала (Application.Run), как это делают пользователи вручную
+        // из файла Excel: макрос сам правит нужные ячейки и (обычно) сам сохраняет
+        // книгу. Параметры: номер строки, дата и время фактического окончания.
+        if (TryRunJournalMacro(wb, _config.JournalCloseMacro, out _,
+                row, actualDateValue, actualTimeValue))
+        {
+            if (!_config.JournalMacroSavesWorkbook)
+            {
+                wb.Save();
+            }
+
+            _logger.Info($"Заявка №{request.Number} закрыта через макрос журнала: строка {row}, дата {actualDateValue}, время {actualTimeValue}.");
+            return;
+        }
+
         SetDateText(wb, sheet, row, ColActualDate, actualDateValue);
         SetTimeText(wb, sheet, row, ColActualTime, actualTimeValue);
         SetText(wb, sheet, row, ColPermission, "Разрешено");
@@ -321,6 +350,26 @@ public sealed class ExcelJournalService : IRequestJournalService
 
         EnsureJournalExists();
 
+        var sourceRow = request.SourceRow;
+
+        // Книга-макрос «Импорт заявок» (MacroWorkbookPath): продление выполняет её
+        // VBA-макрос через Application.Run. Программа открывает книгу-макрос и
+        // передаёт макросу путь к журналу, строку заявки и новую дату окончания;
+        // макрос сам добавляет новую заявку и сохраняет журнал. Номер новой заявки
+        // берём из результата макроса; если макрос его не вернул — «последний номер + 1».
+        if (TryRunMacroWorkbookMacro(ExtendMacroName(), out var macroWorkbookResult,
+                JournalPath, sourceRow, newEndDate))
+        {
+            var resolvedNumber = MacroResultToString(macroWorkbookResult);
+            if (string.IsNullOrWhiteSpace(resolvedNumber))
+            {
+                resolvedNumber = NextRequestNumberFromJournal();
+            }
+
+            _logger.Info($"Заявка продлена через макрос книги «Импорт заявок»: новая заявка №{resolvedNumber}.");
+            return resolvedNumber;
+        }
+
         using var wb = _workbookFactory.Open(JournalPath);
         var sheet = GetJournalSheet(wb);
         if (sheet < 0)
@@ -330,11 +379,38 @@ public sealed class ExcelJournalService : IRequestJournalService
 
         EnsureWritable(wb);
 
-        var sourceRow = request.SourceRow;
-
         var lastRow = FindLastRowWithData(wb, sheet, ColNumber);
         var newNumber = GetNextRequestNumber(wb, sheet, lastRow);
         var newRow = lastRow + 1;
+
+        // Если в конфиге задан макрос продления — выполняем операцию через готовый
+        // VBA-макрос журнала (Application.Run), как это делают пользователи вручную
+        // из файла Excel: макрос сам добавляет новую заявку и (обычно) сам сохраняет
+        // книгу. Параметры: номер строки исходной заявки и новая дата окончания.
+        // Номер новой заявки берём из результата макроса, если он его вернул;
+        // иначе — как во встроенной логике (последний номер + 1).
+        if (TryRunJournalMacro(wb, _config.JournalExtendMacro, out var macroResult,
+                sourceRow, newEndDate))
+        {
+            if (!_config.JournalMacroSavesWorkbook)
+            {
+                wb.Save();
+            }
+
+            var resolvedNumber = macroResult is null
+                || macroResult is System.Reflection.Missing
+                || macroResult is DBNull
+                ? null
+                : Convert.ToString(macroResult, CultureInfo.InvariantCulture);
+
+            if (string.IsNullOrWhiteSpace(resolvedNumber))
+            {
+                resolvedNumber = newNumber;
+            }
+
+            _logger.Info($"Заявка продлена через макрос журнала: новая заявка №{resolvedNumber}, строка {newRow}.");
+            return resolvedNumber;
+        }
 
         // В «Объёме работ» смотрим подпись о предыдущем продлении и убираем её
         // (CleanVolume), чтобы старая пометка не копилась, а в новой заявке
@@ -368,20 +444,20 @@ public sealed class ExcelJournalService : IRequestJournalService
         return new RequestRecord
         {
             Number = ReadCellText(grid, row, ColNumber + 1),
-            DateStr = ReadCellText(grid, row, ColDate + 1),
-            StartDate = ReadCellText(grid, row, ColStartDate + 1),
+            DateStr = ReadDateCellText(grid, row, ColDate + 1),
+            StartDate = ReadDateCellText(grid, row, ColStartDate + 1),
             StartTime = ReadCellTime(grid, row, ColStartTime + 1),
             Workshop = ReadCellText(grid, row, ColWorkshop + 1),
             Prefix = ReadCellText(grid, row, ColPrefix + 1),
             Name = ReadCellText(grid, row, ColName + 1),
             Equipment = ReadCellText(grid, row, ColEquipment + 1),
             Volume = ReadCellText(grid, row, ColVolume + 1),
-            EndDate = ReadCellText(grid, row, ColEndDate + 1),
+            EndDate = ReadDateCellText(grid, row, ColEndDate + 1),
             EndTime = ReadCellTime(grid, row, ColEndTime + 1),
-            ActualDate = ReadCellText(grid, row, ColActualDate + 1),
+            ActualDate = ReadDateCellText(grid, row, ColActualDate + 1),
             ActualTime = ReadCellTime(grid, row, ColActualTime + 1),
             Status = permission.Length == 0 && comment.Length == 0 ? "ОТКРЫТА" : "ЗАКРЫТА",
-            ReserveDate = ReadCellText(grid, row, ColReserveDate + 1),
+            ReserveDate = ReadDateCellText(grid, row, ColReserveDate + 1),
             ReserveTime = ReadCellTime(grid, row, ColReserveTime + 1),
             SourceRow = row,
         };
@@ -402,6 +478,35 @@ public sealed class ExcelJournalService : IRequestJournalService
 
     private static string ReadCellTime(object?[,] grid, int row, int column) =>
         ExcelCellReader.ReadTime(GridGet(grid, row, column));
+
+    /// <summary>
+    /// Читает ячейку колонки «дата» журнала как текст <c>dd.MM.yyyy</c>. Дата,
+    /// сохранённая «голым» числом — серийным номером OADate (старые/ошибочные
+    /// версии программы) — превращается в настоящую дату, чтобы в списке заявок
+    /// не отображались «непонятные цифры» и значение правильно переносилось при
+    /// закрытии/продлении заявки.
+    /// </summary>
+    private static string ReadDateCellText(object?[,] grid, int row, int column)
+    {
+        var raw = GridGet(grid, row, column);
+        switch (raw)
+        {
+            case DateTime dateTime:
+                return dateTime.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
+
+            case double serial when serial >= MinJournalOaDateSerial && serial <= MaxJournalOaDateSerial:
+                return DateTime.FromOADate(serial).ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
+
+            case float single when single >= MinJournalOaDateSerial && single <= MaxJournalOaDateSerial:
+                return DateTime.FromOADate(single).ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
+
+            case string text when TryParseJournalDate(text, out var parsed):
+                return parsed.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
+
+            default:
+                return ExcelCellReader.ReadText(raw);
+        }
+    }
 
     /// <summary>Журнал — первый лист книги; индекс 1, либо -1 если листов нет.</summary>
     private static int GetJournalSheet(IExcelWorkbook wb) =>
@@ -438,10 +543,36 @@ public sealed class ExcelJournalService : IRequestJournalService
     {
         date = default;
         var text = (value ?? string.Empty).Trim();
-        return text.Length != 0 &&
-               DateTime.TryParseExact(text, DateFormats, CultureInfo.InvariantCulture,
-                   DateTimeStyles.None, out date);
+        if (text.Length == 0)
+        {
+            return false;
+        }
+
+        if (DateTime.TryParseExact(text, DateFormats, CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out date))
+        {
+            return true;
+        }
+
+        // Старые/ошибочные версии программы могли сохранить дату «голым» числом —
+        // серийным номером Excel (OADate, например «45992» для 05.11.2025) без
+        // формата даты. Распознаём такие значения и превращаем их в настоящую дату,
+        // чтобы при переносе в ячейки журнала снова получалась дата, а не «цифры».
+        if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var serial) &&
+            serial >= MinJournalOaDateSerial && serial <= MaxJournalOaDateSerial)
+        {
+            date = DateTime.FromOADate(serial).Date;
+            return true;
+        }
+
+        return false;
     }
+
+    /// <summary>Минимальный серийный номер OADate, который считаем датой журнала (1990-01-01).</summary>
+    private const double MinJournalOaDateSerial = 32874.0;
+
+    /// <summary>Максимальный серийный номер OADate, который считаем датой журнала (2099-12-31).</summary>
+    private const double MaxJournalOaDateSerial = 73050.0;
 
     private void EnsureJournalExists()
     {
@@ -474,6 +605,162 @@ public sealed class ExcelJournalService : IRequestJournalService
                 "Сейчас журнал редактируется параллельно. Закройте журнал у других пользователей " +
                 "или подождите и повторите операцию.");
         }
+    }
+
+    /// <summary>
+    /// Пытается выполнить операцию через готовый VBA-макрос журнала
+    /// (<c>Application.Run</c>), если в конфиге задано имя макроса. Возвращает
+    /// <c>true</c>, если макрос вызван. Если имя макроса пусто (макрос не настроен)
+    /// либо открытая книга не умеет запускать макросы (например, ClosedXML в
+    /// тестах) — <c>false</c>, и используется встроенная логика записи ячеек.
+    /// </summary>
+    private bool TryRunJournalMacro(IExcelWorkbook wb, string? macroName, out object? result, params object?[] parameters)
+    {
+        result = null;
+
+        var name = (macroName ?? string.Empty).Trim();
+        if (name.Length == 0)
+        {
+            return false;
+        }
+
+        if (wb is not IExcelMacroRunner runner)
+        {
+            _logger.Warn(
+                $"Макрос '{name}' задан в конфиге, но текущая реализация книги не " +
+                "поддерживает запуск VBA-макросов — используется встроенная запись ячеек.");
+            return false;
+        }
+
+        result = runner.RunMacro(name, parameters);
+        return true;
+    }
+
+    /// <summary>
+    /// Выполняет операцию через макрос книги-макроса «Импорт заявок» (если путь
+    /// задан в конфиге): открывает книгу-макрос и вызывает её VBA-макрос через
+    /// <c>Application.Run</c> с переданными параметрами. Возвращает <c>true</c>,
+    /// если макрос выполнен и вернул «положительный» результат (закрытие — True,
+    /// продление — номер новой заявки). Если книга-макрос не задана, файл не найден,
+    /// книга не умеет запускать макросы либо макрос вернул «отрицательный» результат
+    /// (журнал занят/строка не найдена) — <c>false</c>, и используется встроенная
+    /// запись ячеек: для занятого журнала она даст понятную ошибку с автоповтором.
+    /// </summary>
+    private bool TryRunMacroWorkbookMacro(string macroName, out object? result, params object?[] parameters)
+    {
+        result = null;
+
+        var bookPath = (_config.MacroWorkbookPath ?? string.Empty).Trim();
+        if (bookPath.Length == 0 || !File.Exists(bookPath))
+        {
+            return false;
+        }
+
+        var name = (macroName ?? string.Empty).Trim();
+        if (name.Length == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var wb = _workbookFactory.Open(bookPath);
+            if (wb is not IExcelMacroRunner runner)
+            {
+                _logger.Warn(
+                    $"Книга-макрос «Импорт заявок» ({bookPath}) не поддерживает запуск " +
+                    "VBA-макросов — используется встроенная запись ячеек.");
+                return false;
+            }
+
+            result = runner.RunMacro(name, parameters);
+            _logger.Debug($"Макрос '{name}' книги-макроса «Импорт заявок» выполнен (результат: {MacroResultToString(result)}).");
+            return IsSuccessfulMacroResult(result);
+        }
+        catch (Exception ex)
+        {
+            // Макрос не выполнился (COM-ошибка, макрос недоступен и т. п.) — не
+            // «молчаливый» сбой, а переход на встроенную запись ячеек.
+            _logger.Warn($"Не удалось выполнить макрос '{name}' из книги-макроса «Импорт заявок» — используется встроенная запись ячеек ({ex.Message}).");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// «Положительный» результат макроса книги-макроса: <c>true</c> (закрытие) либо
+    /// непустая строка — номер новой заявки (продление). <c>false</c>/пусто — операция
+    /// не выполнена (журнал занят, строка не найдена).
+    /// </summary>
+    private static bool IsSuccessfulMacroResult(object? result)
+    {
+        switch (result)
+        {
+            case null:
+            case System.Reflection.Missing:
+            case DBNull:
+                return false;
+
+            case bool ok:
+                return ok;
+
+            case string text:
+                return !string.IsNullOrWhiteSpace(text);
+
+            default:
+                // Число и прочие значения — считаем успехом (макрос вернул результат).
+                return true;
+        }
+    }
+
+    /// <summary>Имя макроса закрытия в книге-макросах: настраиваемое или «CloseRequestAuto».</summary>
+    private string CloseMacroName() => ResolveMacroName(_config.JournalCloseMacro, "CloseRequestAuto");
+
+    /// <summary>Имя макроса продления в книге-макросах: настраиваемое или «ExtendRequestAuto».</summary>
+    private string ExtendMacroName() => ResolveMacroName(_config.JournalExtendMacro, "ExtendRequestAuto");
+
+    private static string ResolveMacroName(string? configuredName, string defaultName)
+    {
+        var name = (configuredName ?? string.Empty).Trim();
+        return name.Length == 0 ? defaultName : name;
+    }
+
+    /// <summary>Текстовое представление результата макроса (для лога и номера заявки).</summary>
+    private static string? MacroResultToString(object? result)
+    {
+        if (result is null || result is System.Reflection.Missing || result is DBNull)
+        {
+            return null;
+        }
+
+        return Convert.ToString(result, CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Номер новой заявки «по журналу» (последний номер + 1) — используется, когда
+    /// макрос книги-макроса выполнил продление, но не вернул номер новой заявки.
+    /// </summary>
+    private string NextRequestNumberFromJournal()
+    {
+        var grid = ReadJournalGrid(JournalPath, out var lastRow);
+        if (grid is null)
+        {
+            return "1";
+        }
+
+        for (var row = lastRow; row >= 2; row--)
+        {
+            var numberText = ReadCellText(grid, row, ColNumber + 1);
+            if (numberText.Length == 0)
+            {
+                continue;
+            }
+
+            return int.TryParse(numberText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
+                ? (number + 1).ToString(CultureInfo.InvariantCulture)
+                : "1";
+        }
+
+        return "1";
     }
 
     private static int FindLastRowWithData(IExcelWorkbook wb, int sheet, int column)
@@ -525,8 +812,9 @@ public sealed class ExcelJournalService : IRequestJournalService
 
     /// <summary>
     /// Приводит пользовательскую дату к формату журнала <c>dd.MM.yy</c>
-    /// (как в VBA-макросе). Если распознать дату не удалось — значение
-    /// передаётся в ячейку как есть.
+    /// (как в VBA-макросе). Распознаются форматы журнала и «число-даты» (серийный
+    /// номер OADate, который могли оставить старые версии). Если распознать дату
+    /// не удалось — значение передаётся в ячейку как есть.
     /// </summary>
     private static string NormalizeJournalDate(string? value)
     {
@@ -536,8 +824,7 @@ public sealed class ExcelJournalService : IRequestJournalService
             return string.Empty;
         }
 
-        if (DateTime.TryParseExact(text, DateFormats, CultureInfo.InvariantCulture,
-                DateTimeStyles.None, out var date))
+        if (TryParseJournalDate(text, out var date))
         {
             return date.ToString("dd.MM.yy", CultureInfo.InvariantCulture);
         }

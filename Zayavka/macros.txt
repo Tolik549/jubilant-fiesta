@@ -1,0 +1,1118 @@
+Option Explicit
+
+' Константы для работы с файлами и данными
+Dim JOURNAL_PATH As String
+Const JOURNAL_PATH_KEY As String = "JournalPath"
+Const TARGET_SHEET As String = "Импорт открытых заявок"
+Const WORKSHOP_FILTER As String = "КТЦ"
+Const UPDATE_INTERVAL As String = "00:05:00" ' Интервал обновления 5 минут
+
+' Глобальные переменные для контроля автообновления
+Private NextUpdateTime As Date
+Private AutoUpdateMode As Boolean ' Флаг для определения режима автообновления
+
+' Столбцы в журнале заявок
+Const COL_NUMBER As String = "A"    ' Номер заявки
+Const COL_DATE As String = "B"      ' Дата подачи
+Const COL_WORKSHOP As String = "D"  ' Цех
+Const COL_PREFIX As String = "E"    ' Префикс
+Const COL_NAME As String = "F"      ' Сокращенное диспетчерское наименование
+Const COL_EQUIPMENT As String = "G" ' Номер оборудования
+Const COL_VOLUME As String = "K"    ' Объем работ
+Const COL_END_DATE As String = "N"  ' Дата окончания
+Const COL_PERMISSION As String = "W" ' Разрешение начальника цеха
+Const COL_COMMENT As String = "X"    ' Комментарий к разрешению
+Const COL_ACTUAL_DATE As String = "U" ' Дата фактического окончания
+Const COL_ACTUAL_TIME As String = "V" ' Время фактического окончания
+Const COL_RESERVE_DATE As String = "Y" ' Дата ввода в резерв
+Const COL_RESERVE_TIME As String = "Z" ' Время ввода в резерв
+
+' =============== ПРОЦЕДУРЫ АВТООБНОВЛЕНИЯ ===============
+
+' Главная процедура автообновления
+Public Sub StartAutoUpdate()
+    ' Устанавливаем флаг авторежима
+    AutoUpdateMode = True
+    
+    ' Отключаем обработку ошибок
+    On Error GoTo ErrorHandler
+    
+    ' Обновляем статус
+    Application.StatusBar = "Выполняется проверка открытых заявок... " & Now
+    
+    ' Вызываем процедуру импорта открытых заявок
+    ImportOpenRequests
+    
+    ' Обновляем статус
+    Application.StatusBar = "Последняя проверка: " & Now & ". Следующая через 5 минут"
+    
+    ' Планируем следующее обновление
+    ScheduleNextUpdate
+    
+    ' Сбрасываем флаг авторежима
+    AutoUpdateMode = False
+    
+    Exit Sub
+
+ErrorHandler:
+    MsgBox "Ошибка при автообновлении: " & Err.Description, vbCritical, "Ошибка"
+    Application.StatusBar = "Ошибка автообновления: " & Err.Description
+    ' Пытаемся запланировать следующее обновление
+    ScheduleNextUpdate
+    AutoUpdateMode = False
+End Sub
+
+' Остановка автообновления
+Public Sub StopAutoUpdate()
+    On Error Resume Next
+    CancelNextUpdate
+    Application.StatusBar = "Автообновление остановлено"
+    UpdateAutoUpdateStatus "Stopped"
+    On Error GoTo 0
+End Sub
+
+' Планирование следующего обновления
+Public Sub ScheduleNextUpdate()
+    ' Отменяем предыдущий запланированный запуск
+    CancelNextUpdate
+    
+    ' Планируем новый запуск через 5 минут
+    NextUpdateTime = Now + TimeValue(UPDATE_INTERVAL)
+    Application.OnTime NextUpdateTime, "StartAutoUpdate", , True
+End Sub
+
+' Отмена запланированного обновления
+Public Sub CancelNextUpdate()
+    On Error Resume Next
+    If NextUpdateTime <> 0 Then
+        Application.OnTime NextUpdateTime, "StartAutoUpdate", , False
+        NextUpdateTime = 0
+    End If
+    On Error GoTo 0
+End Sub
+
+' Обновление статуса автообновления
+Public Sub UpdateAutoUpdateStatus(Status As String)
+    ' Обновляем статус на листе, если он существует
+    On Error Resume Next
+    Dim ws As Worksheet
+    Set ws = ThisWorkbook.Worksheets(TARGET_SHEET)
+    If Not ws Is Nothing Then
+        ' Можно добавить информацию о статусе в скрытую ячейку
+        ws.Range("IV1").Value = "Статус автообновления: " & Status
+        ws.Range("IV2").Value = "Последняя проверка: " & Now
+    End If
+    On Error GoTo 0
+End Sub
+
+' Функция для ручного запуска автообновления
+Sub ManualAutoUpdate()
+    AutoUpdateMode = False ' При ручном запуске не в авторежиме
+    StartAutoUpdate
+End Sub
+
+' =============== ОСНОВНЫЕ ПРОЦЕДУРЫ РАБОТЫ С ЗАЯВКАМИ ===============
+
+' Основная процедура импорта данных
+Sub ImportOpenRequests()
+    On Error GoTo ErrorHandler
+    
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = False
+    
+    Dim journalWB As Workbook
+    Dim currentWB As Workbook
+    Dim journalWS As Worksheet
+    Dim targetWS As Worksheet
+    Dim lastRow As Long
+    Dim i As Long
+    Dim targetRow As Long
+    Dim filterRange As Range
+    Dim cell As Range
+    Dim fso As Object
+    Dim journalFullPath As String
+    
+    Set currentWB = ThisWorkbook
+    
+    ' Получаем или запрашиваем путь к журналу
+    If Not GetJournalPath(journalFullPath) Then
+        Exit Sub
+    End If
+    
+    ' Проверяем существование файла
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FileExists(journalFullPath) Then
+        If Not AutoUpdateMode Then
+            MsgBox "Файл журнала не найден по указанному пути:" & vbCrLf & journalFullPath, vbExclamation
+        End If
+        SaveSetting "JournalApp", "Settings", JOURNAL_PATH_KEY, "" ' Сбрасываем путь
+        Exit Sub
+    End If
+    
+    ' Проверяем, открыт ли уже журнал
+    Dim isAlreadyOpen As Boolean
+    Dim wbName As String
+    
+    isAlreadyOpen = False
+    wbName = fso.GetFileName(journalFullPath)
+    
+    For Each journalWB In Workbooks
+        If journalWB.FullName = journalFullPath Or journalWB.Name = wbName Then
+            isAlreadyOpen = True
+            Exit For
+        End If
+    Next journalWB
+    
+    ' Открываем журнал заявок (если еще не открыт)
+    If Not isAlreadyOpen Then
+        Set journalWB = Workbooks.Open(journalFullPath, ReadOnly:=False)
+    Else
+        Set journalWB = Workbooks(wbName)
+    End If
+    
+    Set journalWS = journalWB.Sheets(1)
+    
+    ' Создаем или очищаем лист для импорта
+    CreateOrClearTargetSheet currentWB
+    
+    Set targetWS = currentWB.Sheets(TARGET_SHEET)
+    targetRow = 2
+    
+    ' Находим последнюю строку в журнале
+    lastRow = journalWS.Cells(journalWS.Rows.Count, COL_NUMBER).End(xlUp).Row
+    
+    ' Заголовки в целевой таблице
+    With targetWS
+        .Cells(1, 1).Value = "Номер заявки"
+        .Cells(1, 2).Value = "Дата подачи"
+        .Cells(1, 3).Value = "Префикс"
+        .Cells(1, 4).Value = "Сокращенное диспетчерское наименование"
+        .Cells(1, 5).Value = "Номер оборудования"
+        .Cells(1, 6).Value = "Объем работ"
+        .Cells(1, 7).Value = "Дата окончания"
+        .Cells(1, 8).Value = "Статус"
+        .Cells(1, 11).Value = "Дата факт. окончания"
+        .Cells(1, 12).Value = "Время факт. окончания"
+        .Cells(1, 13).Value = "Дата ввода в резерв"
+        .Cells(1, 14).Value = "Время ввода в резерв"
+        .Columns(11).ColumnWidth = 15
+        .Columns(12).ColumnWidth = 15
+        .Columns(13).ColumnWidth = 15
+        .Columns(14).ColumnWidth = 15
+    End With
+    
+    ' Фильтруем и импортируем данные
+    For i = 2 To lastRow
+        Set cell = journalWS.Cells(i, COL_WORKSHOP)
+        
+        ' Проверяем условия фильтрации
+        If cell.Value = WORKSHOP_FILTER And _
+           IsEmpty(journalWS.Cells(i, COL_PERMISSION)) And _
+           IsEmpty(journalWS.Cells(i, COL_COMMENT)) Then
+            
+            ' Копируем данные
+            With targetWS
+                .Cells(targetRow, 1).Value = journalWS.Cells(i, COL_NUMBER).Value
+                .Cells(targetRow, 2).Value = journalWS.Cells(i, COL_DATE).Value
+                .Cells(targetRow, 3).Value = journalWS.Cells(i, COL_PREFIX).Value
+                .Cells(targetRow, 4).Value = journalWS.Cells(i, COL_NAME).Value
+                .Cells(targetRow, 5).Value = journalWS.Cells(i, COL_EQUIPMENT).Value
+                .Cells(targetRow, 6).Value = journalWS.Cells(i, COL_VOLUME).Value
+                .Cells(targetRow, 7).Value = journalWS.Cells(i, COL_END_DATE).Value
+                .Cells(targetRow, 8).Value = "ОТКРЫТА"
+                .Cells(targetRow, 13).Value = journalWS.Cells(i, COL_RESERVE_DATE).Value
+                .Cells(targetRow, 14).Value = journalWS.Cells(i, COL_RESERVE_TIME).Value
+                
+                ' Сохраняем ссылку на исходную строку
+                .Cells(targetRow, 9).Value = i ' Скрытый столбец с номером строки в журнале
+                ' Сохраняем путь к журналу в скрытой ячейке
+                .Cells(targetRow, 10).Value = journalFullPath
+            End With
+            
+            targetRow = targetRow + 1
+        End If
+    Next i
+    
+    ' Форматируем таблицу
+    FormatTargetSheet targetWS
+    
+    ' Создаем кнопки управления
+    CreateControlButtons targetWS
+    
+    ' Создаем кнопку изменения пути к журналу на листе
+    CreateJournalPathButton targetWS
+    
+    ' Сохраняем журнал
+    journalWB.Save
+    
+    ' Закрываем журнал (только если открывали его мы)
+    If Not isAlreadyOpen Then
+        journalWB.Close SaveChanges:=True
+    End If
+    
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    
+    ' Плавный переход на вкладку (только если это не автообновление)
+    If Not AutoUpdateMode Then
+        With targetWS
+            .Activate
+            .Cells(1, 1).Select
+            ' Прокручиваем к началу таблицы
+            .Application.Goto .Cells(1, 1), Scroll:=True
+        End With
+        
+        MsgBox "Импорт завершен успешно! Загружено " & (targetRow - 2) & " заявок.", vbInformation
+    End If
+    
+    ' Обновляем статус автообновления
+    UpdateAutoUpdateStatus "Running"
+    
+    Exit Sub
+    
+ErrorHandler:
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    
+    If Not journalWB Is Nothing Then
+        On Error Resume Next
+        journalWB.Save
+        If Not isAlreadyOpen Then
+            journalWB.Close SaveChanges:=True
+        End If
+        On Error GoTo 0
+    End If
+    
+    If Not AutoUpdateMode Then
+        MsgBox "Ошибка при импорте данных: " & Err.Description, vbCritical
+    End If
+End Sub
+
+' Получение пути к журналу из настроек или запрос у пользователя
+Function GetJournalPath(ByRef fullPath As String) As Boolean
+    ' Пытаемся получить сохраненный путь
+    Dim savedPath As String
+    savedPath = GetSetting("JournalApp", "Settings", JOURNAL_PATH_KEY, "")
+    
+    If savedPath <> "" Then
+        ' Проверяем, существует ли файл по сохраненному пути
+        Dim fso As Object
+        Set fso = CreateObject("Scripting.FileSystemObject")
+        
+        If fso.FileExists(savedPath) Then
+            fullPath = savedPath
+            GetJournalPath = True
+            Exit Function
+        Else
+            ' Файл не найден - запрашиваем новый путь (только если не в авторежиме)
+            If Not AutoUpdateMode Then
+                MsgBox "Файл журнала не найден по сохраненному пути." & vbCrLf & _
+                       "Пожалуйста, укажите новый путь.", vbExclamation
+            Else
+                ' В авторежиме просто возвращаем False
+                GetJournalPath = False
+                Exit Function
+            End If
+        End If
+    End If
+    
+    ' В авторежиме не запрашиваем путь
+    If AutoUpdateMode Then
+        GetJournalPath = False
+        Exit Function
+    End If
+    
+    ' Запрашиваем путь у пользователя
+    Dim fileDialog As fileDialog
+    Set fileDialog = Application.fileDialog(msoFileDialogFilePicker)
+    
+    With fileDialog
+        .Title = "Выберите файл журнала заявок"
+        .Filters.Clear
+        .Filters.Add "Excel Files", "*.xlsx; *.xlsm; *.xls"
+        .AllowMultiSelect = False
+        
+        If .Show = -1 Then
+            fullPath = .SelectedItems(1)
+            ' Сохраняем путь в настройках
+            SaveSetting "JournalApp", "Settings", JOURNAL_PATH_KEY, fullPath
+            GetJournalPath = True
+        Else
+            If Not AutoUpdateMode Then
+                MsgBox "Операция отменена. Файл журнала не выбран.", vbInformation
+            End If
+            GetJournalPath = False
+        End If
+    End With
+End Function
+
+' Создание или очистка целевого листа
+Sub CreateOrClearTargetSheet(wb As Workbook)
+    Dim ws As Worksheet
+    
+    On Error Resume Next
+    Set ws = wb.Sheets(TARGET_SHEET)
+    On Error GoTo 0
+    
+    If ws Is Nothing Then
+        Set ws = wb.Sheets.Add
+        ws.Name = TARGET_SHEET
+    Else
+        ws.Cells.Clear
+        ' Удаляем старые кнопки
+        Dim btn As Shape
+        For Each btn In ws.Shapes
+            If btn.Type = msoFormControl Then
+                btn.Delete
+            End If
+        Next btn
+    End If
+    
+    ' Добавляем скрытые столбцы для служебной информации
+    ws.Columns(9).Hidden = True ' Номер строки в журнале
+    ws.Columns(10).Hidden = True ' Путь к журналу
+End Sub
+
+' Форматирование целевого листа
+Sub FormatTargetSheet(ws As Worksheet)
+    With ws
+        ' Автоподбор ширины столбцов
+        .Columns.AutoFit
+        
+        ' Форматирование заголовков
+        With .Rows(1)
+            .Font.Bold = True
+            .HorizontalAlignment = xlCenter
+            .Interior.Color = RGB(200, 200, 200)
+        End With
+        
+        ' Скрываем служебные столбцы
+        .Columns(9).Hidden = True
+        .Columns(10).Hidden = True
+        
+        ' Добавляем границы
+        If .Cells(2, 1).Value <> "" Then
+            Dim lastRow As Long
+            lastRow = .Cells(.Rows.Count, 1).End(xlUp).Row
+            With .Range(.Cells(1, 1), .Cells(lastRow, 14))
+                .Borders.LineStyle = xlContinuous
+                .Borders.Weight = xlThin
+            End With
+        End If
+    End With
+End Sub
+
+' Создание кнопок управления
+Sub CreateControlButtons(ws As Worksheet)
+    Dim lastRow As Long
+    Dim i As Long
+    Dim closeBtn As Shape
+    Dim extendBtn As Shape
+    
+    lastRow = ws.Cells(ws.Rows.Count, 1).End(xlUp).Row
+    
+    For i = 2 To lastRow
+        If ws.Cells(i, 8).Value = "ОТКРЫТА" Then
+            ' Кнопка "Закрыть"
+            Set closeBtn = ws.Shapes.AddFormControl(xlButtonControl, _
+                ws.Cells(i, 9).Left, ws.Cells(i, 1).Top, 60, 20)
+            closeBtn.OnAction = "CloseRequest"
+            closeBtn.TextFrame.Characters.Text = "Закрыть"
+            closeBtn.Name = "CloseBtn_" & i
+            
+            ' Кнопка "Продлить"
+            Set extendBtn = ws.Shapes.AddFormControl(xlButtonControl, _
+                ws.Cells(i, 9).Left + 65, ws.Cells(i, 1).Top, 60, 20)
+            extendBtn.OnAction = "ExtendRequest"
+            extendBtn.TextFrame.Characters.Text = "Продлить"
+            extendBtn.Name = "ExtendBtn_" & i
+        End If
+    Next i
+End Sub
+
+' Закрытие заявки
+Sub CloseRequest()
+    On Error GoTo ErrorHandler
+    
+    Application.ScreenUpdating = False
+    
+    Dim ws As Worksheet
+    Dim journalWB As Workbook
+    Dim journalWS As Worksheet
+    Dim currentRow As Long
+    Dim requestNumber As String
+    Dim workVolume As String
+    Dim journalRow As Long
+    Dim lastRow As Long
+    Dim i As Long
+    Dim journalPath As String
+    Dim isAlreadyOpen As Boolean
+    Dim wbName As String
+    Dim fso As Object
+    
+    Set ws = ActiveSheet
+    If ws.Name <> TARGET_SHEET Then Exit Sub
+    
+    ' Определяем строку кнопки
+    currentRow = GetButtonRow(Application.Caller)
+    If currentRow = 0 Then Exit Sub
+    
+    ' Получаем данные заявки
+    requestNumber = ws.Cells(currentRow, 1).Value
+    workVolume = ws.Cells(currentRow, 6).Value
+    journalRow = ws.Cells(currentRow, 9).Value
+    journalPath = ws.Cells(currentRow, 10).Value
+    
+    ' Проверяем путь к журналу
+    If journalPath = "" Then
+        MsgBox "Путь к журналу не найден. Выполните импорт заново.", vbExclamation
+        Exit Sub
+    End If
+    
+    ' Проверяем существование файла
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FileExists(journalPath) Then
+        MsgBox "Файл журнала не найден по пути:" & vbCrLf & journalPath, vbExclamation
+        Exit Sub
+    End If
+    
+    ' Проверяем, открыт ли уже журнал
+    isAlreadyOpen = False
+    wbName = fso.GetFileName(journalPath)
+    
+    For Each journalWB In Workbooks
+        If journalWB.FullName = journalPath Or journalWB.Name = wbName Then
+            isAlreadyOpen = True
+            Exit For
+        End If
+    Next journalWB
+    
+    ' Открываем журнал (если еще не открыт)
+    If Not isAlreadyOpen Then
+        Set journalWB = Workbooks.Open(journalPath, ReadOnly:=False)
+    Else
+        Set journalWB = Workbooks(wbName)
+    End If
+    
+    Set journalWS = journalWB.Sheets(1)
+    
+    ' Находим заявку в журнале
+    lastRow = journalWS.Cells(journalWS.Rows.Count, COL_NUMBER).End(xlUp).Row
+    
+    For i = 2 To lastRow
+        If journalWS.Cells(i, COL_NUMBER).Value = requestNumber And _
+           journalWS.Cells(i, COL_VOLUME).Value = workVolume Then
+            
+            ' Заполняем данные закрытия
+            With journalWS
+                ' Дата фактического окончания (приоритет: резервная дата Y, затем дата из рабочего листа U, затем текущая дата)
+                If Not IsEmpty(.Cells(i, COL_RESERVE_DATE).Value) Then
+                    ' Если есть дата резерва в столбце Y, используем ее
+                    .Cells(i, COL_ACTUAL_DATE).Value = .Cells(i, COL_RESERVE_DATE).Value
+                ElseIf Not IsEmpty(ws.Cells(currentRow, 11).Value) Then
+                    ' Иначе используем дату из рабочего листа
+                    .Cells(i, COL_ACTUAL_DATE).Value = ws.Cells(currentRow, 11).Value
+                Else
+                    ' Иначе текущую дату
+                    .Cells(i, COL_ACTUAL_DATE).Value = Format(Now, "dd.mm.yy")
+                End If
+                
+                ' Время фактического окончания (приоритет: резервное время Z, затем время из рабочего листа V, затем текущее время)
+                If Not IsEmpty(.Cells(i, COL_RESERVE_TIME).Value) Then
+                    ' Если есть время резерва в столбце Z, используем его
+                    .Cells(i, COL_ACTUAL_TIME).Value = .Cells(i, COL_RESERVE_TIME).Value
+                ElseIf Not IsEmpty(ws.Cells(currentRow, 12).Value) Then
+                    ' Иначе используем время из рабочего листа
+                    .Cells(i, COL_ACTUAL_TIME).Value = ws.Cells(currentRow, 12).Value
+                Else
+                    ' Иначе текущее время
+                    .Cells(i, COL_ACTUAL_TIME).Value = Format(Now, "hh:mm")
+                End If
+                
+                ' Разрешение начальника цеха
+                .Cells(i, COL_PERMISSION).Value = "Разрешено"
+            End With
+            
+            Exit For
+        End If
+    Next i
+    
+    ' Сохраняем изменения в журнале
+    journalWB.Save
+    
+    ' Закрываем журнал (только если открывали его мы)
+    If Not isAlreadyOpen Then
+        journalWB.Close SaveChanges:=True
+    End If
+    
+    ' Обновляем статус в рабочей книге
+    ws.Cells(currentRow, 8).Value = "ЗАКРЫТА"
+    
+    ' Удаляем кнопки
+    DeleteButtonsForRow ws, currentRow
+    
+    Application.ScreenUpdating = True
+    MsgBox "Заявка №" & requestNumber & " успешно закрыта!", vbInformation
+    
+    Exit Sub
+    
+ErrorHandler:
+    Application.ScreenUpdating = True
+    If Not journalWB Is Nothing Then
+        On Error Resume Next
+        journalWB.Save
+        If Not isAlreadyOpen Then
+            journalWB.Close SaveChanges:=True
+        End If
+        On Error GoTo 0
+    End If
+    
+    MsgBox "Ошибка при закрытии заявки: " & Err.Description, vbCritical
+End Sub
+
+' Продление заявки
+Sub ExtendRequest()
+    On Error GoTo ErrorHandler
+    
+    Dim ws As Worksheet
+    Dim journalWB As Workbook
+    Dim journalWS As Worksheet
+    Dim currentRow As Long
+    Dim requestNumber As String
+    Dim workVolume As String
+    Dim journalRow As Long
+    Dim lastRow As Long
+    Dim newRequestNumber As String
+    Dim newEndDate As String
+    Dim journalPath As String
+    Dim isAlreadyOpen As Boolean
+    Dim wbName As String
+    Dim fso As Object
+    Dim cleanWorkVolume As String
+    
+    Set ws = ActiveSheet
+    If ws.Name <> TARGET_SHEET Then Exit Sub
+    
+    ' Определяем строку кнопки
+    currentRow = GetButtonRow(Application.Caller)
+    If currentRow = 0 Then Exit Sub
+    
+    ' Запрашиваем новую дату окончания
+    newEndDate = InputBox("Введите новую дату окончания заявки (дд.мм.гггг):", "Продление заявки")
+    If newEndDate = "" Then Exit Sub
+    
+    ' Проверяем формат даты
+    If Not IsDate(newEndDate) Then
+        MsgBox "Неверный формат даты!", vbExclamation
+        Exit Sub
+    End If
+    
+    ' Получаем данные заявки
+    requestNumber = ws.Cells(currentRow, 1).Value
+    workVolume = ws.Cells(currentRow, 6).Value
+    journalPath = ws.Cells(currentRow, 10).Value
+    
+    ' Проверяем путь к журналу
+    If journalPath = "" Then
+        MsgBox "Путь к журналу не найден. Выполните импорт заново.", vbExclamation
+        Exit Sub
+    End If
+    
+    ' Проверяем существование файла
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FileExists(journalPath) Then
+        MsgBox "Файл журнала не найден по пути:" & vbCrLf & journalPath, vbExclamation
+        Exit Sub
+    End If
+    
+    ' Проверяем, открыт ли уже журнал
+    isAlreadyOpen = False
+    wbName = fso.GetFileName(journalPath)
+    
+    For Each journalWB In Workbooks
+        If journalWB.FullName = journalPath Or journalWB.Name = wbName Then
+            isAlreadyOpen = True
+            Exit For
+        End If
+    Next journalWB
+    
+    ' Открываем журнал (если еще не открыт)
+    If Not isAlreadyOpen Then
+        Set journalWB = Workbooks.Open(journalPath, ReadOnly:=False)
+    Else
+        Set journalWB = Workbooks(wbName)
+    End If
+    
+    Set journalWS = journalWB.Sheets(1)
+    
+    ' Находим последний номер заявки
+    lastRow = journalWS.Cells(journalWS.Rows.Count, COL_NUMBER).End(xlUp).Row
+    newRequestNumber = GetNextRequestNumber(journalWS, lastRow)
+    
+    ' Находим продлеваемую заявку
+    For journalRow = 2 To lastRow
+        If journalWS.Cells(journalRow, COL_NUMBER).Value = requestNumber And _
+           journalWS.Cells(journalRow, COL_VOLUME).Value = workVolume Then
+            
+            ' Очищаем объем работ от предыдущих пометок о продлении
+            cleanWorkVolume = journalWS.Cells(journalRow, COL_VOLUME).Value
+            ' Удаляем все вхождения " (Продление заявки №...)" из текста
+            Do While InStr(cleanWorkVolume, " (Продление заявки №") > 0
+                Dim startPos As Integer
+                Dim endPos As Integer
+                startPos = InStr(cleanWorkVolume, " (Продление заявки №")
+                endPos = InStr(startPos, cleanWorkVolume, ")")
+                If endPos > 0 Then
+                    cleanWorkVolume = Left(cleanWorkVolume, startPos - 1) & Mid(cleanWorkVolume, endPos + 1)
+                Else
+                    Exit Do
+                End If
+            Loop
+            ' Дополнительная очистка от лишних пробелов
+            cleanWorkVolume = Trim(cleanWorkVolume)
+            
+            ' Создаем новую заявку
+            With journalWS
+                .Cells(lastRow + 1, COL_NUMBER).Value = newRequestNumber
+                .Cells(lastRow + 1, COL_DATE).Value = Format(Now, "dd.mm.yy")
+                .Cells(lastRow + 1, COL_WORKSHOP).Value = .Cells(journalRow, COL_WORKSHOP).Value
+                .Cells(lastRow + 1, COL_PREFIX).Value = .Cells(journalRow, COL_PREFIX).Value
+                .Cells(lastRow + 1, COL_NAME).Value = .Cells(journalRow, COL_NAME).Value
+                .Cells(lastRow + 1, COL_EQUIPMENT).Value = .Cells(journalRow, COL_EQUIPMENT).Value
+                ' Используем очищенный объем работ
+                .Cells(lastRow + 1, COL_VOLUME).Value = cleanWorkVolume & _
+                    " (Продление заявки №" & requestNumber & ")"
+                .Cells(lastRow + 1, "L").Value = .Cells(journalRow, "N").Value ' L столбец
+                .Cells(lastRow + 1, "M").Value = .Cells(journalRow, "O").Value ' M столбец
+                .Cells(lastRow + 1, COL_END_DATE).Value = Format(CDate(newEndDate), "dd.mm.yy")
+                .Cells(lastRow + 1, "N").Value = Format(CDate(newEndDate), "dd.mm.yy") ' N столбец
+                .Cells(lastRow + 1, "O").Value = "17:00"
+                .Cells(lastRow + 1, "P").Value = "СЗ"
+                
+                ' Добавляем комментарий к старой заявке
+                .Cells(journalRow, COL_COMMENT).Value = "Заявка продлена. См. заявку №" & newRequestNumber
+            End With
+            
+            Exit For
+        End If
+    Next journalRow
+    
+    ' Сохраняем изменения
+    journalWB.Save
+    
+    ' Закрываем журнал (только если открывали его мы)
+    If Not isAlreadyOpen Then
+        journalWB.Close SaveChanges:=True
+    End If
+    
+    ' Обновляем статус
+    ws.Cells(currentRow, 8).Value = "ПРОДЛЕНА"
+    DeleteButtonsForRow ws, currentRow
+    
+    MsgBox "Заявка успешно продлена! Новый номер: " & newRequestNumber, vbInformation
+    
+    Exit Sub
+    
+ErrorHandler:
+    Application.ScreenUpdating = True
+    If Not journalWB Is Nothing Then
+        On Error Resume Next
+        journalWB.Save
+        If Not isAlreadyOpen Then
+            journalWB.Close SaveChanges:=True
+        End If
+        On Error GoTo 0
+    End If
+    
+    MsgBox "Ошибка при продлении заявки: " & Err.Description, vbCritical
+End Sub
+
+' Вспомогательные функции
+
+' Получение номера строки кнопки
+Function GetButtonRow(btnName As String) As Long
+    Dim parts() As String
+    parts = Split(btnName, "_")
+    If UBound(parts) >= 1 Then
+        GetButtonRow = CLng(parts(1))
+    Else
+        GetButtonRow = 0
+    End If
+End Function
+
+' Удаление кнопок для строки
+Sub DeleteButtonsForRow(ws As Worksheet, rowNum As Long)
+    Dim btn As Shape
+    For Each btn In ws.Shapes
+        If btn.Name Like "*_" & rowNum Then
+            btn.Delete
+        End If
+    Next btn
+End Sub
+
+' Получение следующего номера заявки
+Function GetNextRequestNumber(ws As Worksheet, lastRow As Long) As String
+    Dim lastNumber As String
+    Dim num As Long
+    
+    lastNumber = ws.Cells(lastRow, COL_NUMBER).Value
+    If IsNumeric(lastNumber) Then
+        num = CLng(lastNumber) + 1
+    Else
+        ' Если номер не числовой, начинаем с 1
+        num = 1
+    End If
+    
+    GetNextRequestNumber = CStr(num)
+End Function
+
+' Ручное обновление кнопок
+Sub UpdateButtons()
+    Dim ws As Worksheet
+    On Error Resume Next
+    Set ws = ThisWorkbook.Sheets(TARGET_SHEET)
+    On Error GoTo 0
+    
+    If ws Is Nothing Then
+        MsgBox "Лист '" & TARGET_SHEET & "' не найден!", vbExclamation
+        Exit Sub
+    End If
+    
+    ' Удаляем все старые кнопки
+    Dim btn As Shape
+    For Each btn In ws.Shapes
+        If btn.Type = msoFormControl Then
+            btn.Delete
+        End If
+    Next btn
+    
+    ' Создаем новые кнопки
+    CreateControlButtons ws
+    
+    ' Создаем кнопку изменения пути к журналу
+    CreateJournalPathButton ws
+    
+    MsgBox "Кнопки успешно обновлены!", vbInformation
+End Sub
+
+' Кнопка для изменения пути к журналу заявок
+Sub ChangeJournalPath()
+    Dim savedPath As String
+    Dim fullPath As String
+    Dim result As Boolean
+    
+    savedPath = GetSetting("JournalApp", "Settings", JOURNAL_PATH_KEY, "")
+    
+    If savedPath <> "" Then
+        If MsgBox("Текущий сохраненный путь к журналу:" & vbCrLf & vbCrLf & savedPath & _
+                  vbCrLf & vbCrLf & "Хотите изменить его?", _
+                  vbQuestion + vbYesNo, "Изменение пути к журналу") = vbYes Then
+            SaveSetting "JournalApp", "Settings", JOURNAL_PATH_KEY, ""
+        Else
+            Exit Sub
+        End If
+    End If
+    
+    ' Вызываем диалог выбора файла
+    result = GetJournalPath(fullPath)
+    
+    If result Then
+        MsgBox "Новый путь к журналу сохранен:" & vbCrLf & vbCrLf & fullPath, vbInformation, "Путь сохранен"
+    End If
+End Sub
+
+' Создание кнопки изменения пути к журналу на листе
+Sub CreateJournalPathButton(ws As Worksheet)
+    Dim pathBtn As Shape
+    
+    ' Проверяем, не существует ли уже такая кнопка
+    On Error Resume Next
+    Set pathBtn = ws.Shapes("JournalPathBtn")
+    On Error GoTo 0
+    
+    If Not pathBtn Is Nothing Then
+        Exit Sub
+    End If
+    
+    ' Создаем кнопку в правом верхнем углу (столбец O, строка 1)
+    Set pathBtn = ws.Shapes.AddFormControl(xlButtonControl, _
+        ws.Cells(1, 15).Left, ws.Cells(1, 1).Top, 120, 25)
+    pathBtn.OnAction = "ChangeJournalPath"
+    pathBtn.TextFrame.Characters.Text = "Изменить путь к журналу"
+    pathBtn.Name = "JournalPathBtn"
+End Sub
+
+' Функция для сброса сохраненного пути к журналу
+Sub ResetJournalPath()
+    If MsgBox("Вы действительно хотите сбросить сохраненный путь к журналу?", _
+              vbQuestion + vbYesNo, "Сброс пути") = vbYes Then
+        SaveSetting "JournalApp", "Settings", JOURNAL_PATH_KEY, ""
+        MsgBox "Путь к журналу сброшен. При следующем импорте будет запрошен новый путь.", vbInformation
+    End If
+End Sub
+
+' =============== АВТОМАТИЧЕСКИЕ ПРОЦЕДУРЫ (вызов из программы «Импорт заявок») ===============
+' Программа открывает эту книгу и вызывает макросы через Application.Run с параметрами.
+' В отличие от интерактивных кнопок эти процедуры НЕ показывают диалоги (MsgBox/InputBox/
+' FileDialog), не активируют листы и не меняют вкладку — только открывают журнал заявок,
+' выполняют операцию, сохраняют его и возвращают результат:
+'
+'   CloseRequestAuto(journalPath, sourceRow, actualDate, actualTime) — закрыть заявку;
+'   ExtendRequestAuto(journalPath, sourceRow, newEndDate)            — продлить заявку;
+'   OpenJournalForWrite(...)                                         — служебная.
+'
+' Логика операций (приоритет дат, пометка «(Продление заявки №N)», комментарий
+' «Заявка продлена. См. заявку №M») совпадает с интерактивными макросами CloseRequest/
+' ExtendRequest — это те же действия, что пользователь выполняет из файла Excel.
+
+' Открывает журнал заявок для записи, переиспользуя уже открытую книгу (как
+' Workbooks(wbName)) — ровно так же, как интерактивные макросы. Возвращает True,
+' если журнал найден и доступен для записи. Если журнал открыт только для чтения
+' (занят другим пользователем) — возвращает False, ничего не меняя: программа
+' применит собственную запись ячеек (GetObject/ROT) или повторит операцию.
+Private Function OpenJournalForWrite(journalPath As String, ByRef journalWB As Workbook, _
+    ByRef journalWS As Worksheet, ByRef openedByUs As Boolean) As Boolean
+    Dim fso As Object
+    Dim wbName As String
+    Dim wb As Workbook
+    
+    OpenJournalForWrite = False
+    openedByUs = False
+    Set journalWB = Nothing
+    Set journalWS = Nothing
+    
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FileExists(journalPath) Then
+        Exit Function
+    End If
+    
+    wbName = fso.GetFileName(journalPath)
+    
+    ' Ищем уже открытую книгу журнала в текущем экземпляре Excel.
+    For Each wb In Workbooks
+        If wb.FullName = journalPath Or wb.Name = wbName Then
+            Set journalWB = wb
+            Exit For
+        End If
+    Next wb
+    
+    If journalWB Is Nothing Then
+        ' Notify:=False — без диалога «файл используется», если журнал открыт в другом
+        ' экземпляре Excel (книга откроется только для чтения — обнаружено ниже).
+        Set journalWB = Workbooks.Open(journalPath, ReadOnly:=False, _
+            IgnoreReadOnlyRecommended:=True, Notify:=False)
+        openedByUs = True
+    End If
+    
+    ' Многопользовательский журнал: если книга открыта только для чтения — писать нельзя.
+    If journalWB.ReadOnly Then
+        If openedByUs Then
+            journalWB.Close SaveChanges:=False
+            openedByUs = False
+        End If
+        Exit Function
+    End If
+    
+    Set journalWS = journalWB.Sheets(1)
+    OpenJournalForWrite = True
+End Function
+
+
+
+
+
+
+
+
+
+' Закрытие заявки по строке журнала (вызов из программы).
+' Параметры:
+'   journalPath  — полный путь к журналу заявок;
+'   sourceRow    — строка заявки в журнале (номер строки, как в скрытой колонке I);
+'   actualDate   — дата фактического окончания (dd.MM.yy, может быть пустой);
+'   actualTime   — время фактического окончания (HH:mm, может быть пустым).
+' Приоритет даты/времени — как в интерактивном макросе: дата/время ввода в резерв
+' (Y/Z), затем переданные значения, затем текущие дата/время.
+' Возвращает True, если заявка закрыта.
+Public Function CloseRequestAuto(ByVal journalPath As String, ByVal sourceRow As Long, _
+    ByVal actualDate As String, ByVal actualTime As String) As Boolean
+    Dim journalWB As Workbook
+    Dim journalWS As Worksheet
+    Dim openedByUs As Boolean
+    Dim lastRow As Long
+    Dim journalRow As Long
+    Dim i As Long
+    Dim requestNumber As String
+    Dim workVolume As String
+    
+    On Error GoTo ErrorHandler
+    
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = False
+    
+    If sourceRow < 2 Then GoTo CleanExit
+    If Not OpenJournalForWrite(journalPath, journalWB, journalWS, openedByUs) Then
+        GoTo CleanExit
+    End If
+    
+    ' Данные заявки в строке sourceRow; при смещении строк ищем по номеру и объёму
+    ' работ (как интерактивный макрос по кнопке).
+    requestNumber = CStr(journalWS.Cells(sourceRow, COL_NUMBER).Value)
+    workVolume = CStr(journalWS.Cells(sourceRow, COL_VOLUME).Value)
+    journalRow = 0
+    
+    lastRow = journalWS.Cells(journalWS.Rows.Count, COL_NUMBER).End(xlUp).Row
+    For i = 2 To lastRow
+        If CStr(journalWS.Cells(i, COL_NUMBER).Value) = requestNumber And _
+           CStr(journalWS.Cells(i, COL_VOLUME).Value) = workVolume Then
+            journalRow = i
+            Exit For
+        End If
+    Next i
+    
+    If journalRow = 0 Then GoTo CleanExit
+    
+    ' Дата фактического окончания (приоритет: резервная дата Y, затем переданная, затем текущая).
+    If Not IsEmpty(journalWS.Cells(journalRow, COL_RESERVE_DATE).Value) Then
+        journalWS.Cells(journalRow, COL_ACTUAL_DATE).Value = journalWS.Cells(journalRow, COL_RESERVE_DATE).Value
+    ElseIf Len(actualDate) > 0 Then
+        journalWS.Cells(journalRow, COL_ACTUAL_DATE).Value = actualDate
+    Else
+        journalWS.Cells(journalRow, COL_ACTUAL_DATE).Value = Format(Now, "dd.mm.yy")
+    End If
+    
+    ' Время фактического окончания (приоритет: резервное время Z, затем переданное, затем текущее).
+    If Not IsEmpty(journalWS.Cells(journalRow, COL_RESERVE_TIME).Value) Then
+        journalWS.Cells(journalRow, COL_ACTUAL_TIME).Value = journalWS.Cells(journalRow, COL_RESERVE_TIME).Value
+    ElseIf Len(actualTime) > 0 Then
+        journalWS.Cells(journalRow, COL_ACTUAL_TIME).Value = actualTime
+    Else
+        journalWS.Cells(journalRow, COL_ACTUAL_TIME).Value = Format(Now, "hh:mm")
+    End If
+    
+    ' Разрешение начальника цеха.
+    journalWS.Cells(journalRow, COL_PERMISSION).Value = "Разрешено"
+    
+    journalWB.Save
+    CloseRequestAuto = True
+    
+CleanExit:
+    If openedByUs Then
+        On Error Resume Next
+        journalWB.Close SaveChanges:=True
+        On Error GoTo 0
+    End If
+    
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    Exit Function
+
+ErrorHandler:
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    CloseRequestAuto = False
+End Function
+
+
+' Продление заявки по строке журнала (вызов из программы).
+' Параметры:
+'   journalPath — полный путь к журналу заявок;
+'   sourceRow   — строка заявки в журнале;
+'   newEndDate  — новая дата окончания (дд.мм.гггг).
+' Возвращает номер новой заявки (пустая строка — операция не выполнена).
+Public Function ExtendRequestAuto(ByVal journalPath As String, ByVal sourceRow As Long, _
+    ByVal newEndDate As String) As String
+    Dim journalWB As Workbook
+    Dim journalWS As Worksheet
+    Dim openedByUs As Boolean
+    Dim lastRow As Long
+    Dim journalRow As Long
+    Dim i As Long
+    Dim requestNumber As String
+    Dim workVolume As String
+    Dim newRequestNumber As String
+    Dim cleanWorkVolume As String
+    
+    On Error GoTo ErrorHandler
+    
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = False
+    
+    If sourceRow < 2 Then GoTo CleanExit
+    If Not OpenJournalForWrite(journalPath, journalWB, journalWS, openedByUs) Then
+        GoTo CleanExit
+    End If
+    
+    requestNumber = CStr(journalWS.Cells(sourceRow, COL_NUMBER).Value)
+    workVolume = CStr(journalWS.Cells(sourceRow, COL_VOLUME).Value)
+    
+    lastRow = journalWS.Cells(journalWS.Rows.Count, COL_NUMBER).End(xlUp).Row
+    journalRow = 0
+    For i = 2 To lastRow
+        If CStr(journalWS.Cells(i, COL_NUMBER).Value) = requestNumber And _
+           CStr(journalWS.Cells(i, COL_VOLUME).Value) = workVolume Then
+            journalRow = i
+            Exit For
+        End If
+    Next i
+    
+    If journalRow = 0 Then GoTo CleanExit
+    
+    newRequestNumber = GetNextRequestNumber(journalWS, lastRow)
+    
+    ' Очищаем объём работ от предыдущих пометок о продлении (как в ExtendRequest).
+    cleanWorkVolume = journalWS.Cells(journalRow, COL_VOLUME).Value
+    Do While InStr(cleanWorkVolume, " (Продление заявки №") > 0
+        Dim startPos As Integer
+        Dim endPos As Integer
+        startPos = InStr(cleanWorkVolume, " (Продление заявки №")
+        endPos = InStr(startPos, cleanWorkVolume, ")")
+        If endPos > 0 Then
+            cleanWorkVolume = Left(cleanWorkVolume, startPos - 1) & Mid(cleanWorkVolume, endPos + 1)
+        Else
+            Exit Do
+        End If
+    Loop
+    cleanWorkVolume = Trim(cleanWorkVolume)
+    
+    ' Создаём новую заявку.
+    With journalWS
+        .Cells(lastRow + 1, COL_NUMBER).Value = newRequestNumber
+        .Cells(lastRow + 1, COL_DATE).Value = Format(Now, "dd.mm.yy")
+        .Cells(lastRow + 1, COL_WORKSHOP).Value = .Cells(journalRow, COL_WORKSHOP).Value
+        .Cells(lastRow + 1, COL_PREFIX).Value = .Cells(journalRow, COL_PREFIX).Value
+        .Cells(lastRow + 1, COL_NAME).Value = .Cells(journalRow, COL_NAME).Value
+        .Cells(lastRow + 1, COL_EQUIPMENT).Value = .Cells(journalRow, COL_EQUIPMENT).Value
+        .Cells(lastRow + 1, COL_VOLUME).Value = cleanWorkVolume & _
+            " (Продление заявки №" & requestNumber & ")"
+        .Cells(lastRow + 1, "L").Value = .Cells(journalRow, "N").Value ' L столбец
+        .Cells(lastRow + 1, "M").Value = .Cells(journalRow, "O").Value ' M столбец
+        .Cells(lastRow + 1, COL_END_DATE).Value = Format(CDate(newEndDate), "dd.mm.yy")
+        .Cells(lastRow + 1, "N").Value = Format(CDate(newEndDate), "dd.mm.yy") ' N столбец
+        .Cells(lastRow + 1, "O").Value = "17:00"
+        .Cells(lastRow + 1, "P").Value = "СЗ"
+        
+        ' Добавляем комментарий к старой заявке.
+        .Cells(journalRow, COL_COMMENT).Value = "Заявка продлена. См. заявку №" & newRequestNumber
+    End With
+    
+    journalWB.Save
+    ExtendRequestAuto = newRequestNumber
+    
+CleanExit:
+    If openedByUs Then
+        On Error Resume Next
+        journalWB.Close SaveChanges:=True
+        On Error GoTo 0
+    End If
+    
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    Exit Function
+
+ErrorHandler:
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    ExtendRequestAuto = ""
+End Function
+

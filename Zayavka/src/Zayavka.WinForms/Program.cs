@@ -64,7 +64,7 @@ internal static class Program
             // чтобы сохранять оформление файла и не мешать многопользовательской работе.
             var journalService = new ExcelJournalService(config, excelWorkbookFactory, logger: logger);
 
-            Application.Run(new MainForm(passportRepository, journalService, logger));
+            Application.Run(new MainForm(config, passportRepository, journalService, logger));
         }
         catch (Exception ex)
         {

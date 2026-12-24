@@ -19,15 +19,18 @@ public sealed class MainForm : Form
     private readonly IPassportRepository _passportRepository;
     private readonly IRequestJournalService _journalService;
     private readonly IAppLogger? _logger;
+    private readonly IAppConfig _config;
     private readonly WindowPlacementStore _windowPlacement = new();
 
     private PassportTabControl _passportTab = null!;
 
     public MainForm(
+        IAppConfig config,
         IPassportRepository passportRepository,
         IRequestJournalService journalService,
         IAppLogger? logger = null)
     {
+        _config = config ?? throw new ArgumentNullException(nameof(config));
         _passportRepository = passportRepository ?? throw new ArgumentNullException(nameof(passportRepository));
         _journalService = journalService ?? throw new ArgumentNullException(nameof(journalService));
         _logger = logger;
@@ -50,7 +53,7 @@ public sealed class MainForm : Form
         passportPage.Controls.Add(_passportTab);
 
         var importPage = new TabPage("Импорт заявок") { Padding = new Padding(6) };
-        var importRequestsTab = new ImportRequestsTabControl(_journalService, _passportRepository, _logger) { Dock = DockStyle.Fill };
+        var importRequestsTab = new ImportRequestsTabControl(_config, _journalService, _passportRepository, _logger) { Dock = DockStyle.Fill };
         importPage.Controls.Add(importRequestsTab);
 
         tabControl.TabPages.Add(passportPage);
